@@ -80,6 +80,38 @@
     display: none !important;
 }
 
+/* WebKit can clip flyouts on both axes when the header uses overflow-x: clip.
+   Remove the oversized content box so the header can let menus extend below it. */
+.Layout > header.VPNav {
+    overflow: visible;
+}
+
+.VPNav .VPNavBar .content-body {
+    margin-right: 0;
+    padding-right: 0;
+}
+
+@media (min-width: 960px) {
+    /* Use the divider's sidebar offset to paint the navbar up to the viewport edge. */
+    .VPNavBar.has-sidebar .divider-line {
+        position: relative;
+    }
+
+    .VPNavBar.has-sidebar .divider-line::before {
+        position: absolute;
+        inset: auto 0 100%;
+        height: var(--vp-nav-height);
+        background-color: var(--vp-nav-bg-color);
+        transition: background-color 0.5s;
+        pointer-events: none;
+        content: "";
+    }
+}
+
+.VPNavBar .VPFlyout > .menu {
+    top: 100%;
+}
+
 /* ---- header: same 1440px grid and hairline as the landing sections ---- */
 .landing-page-shell .VPNavBar {
     background: var(--lp-bg);
@@ -97,24 +129,6 @@
 
 .landing-page-shell .VPNavBar .content {
     font-family: var(--lp-sans);
-}
-
-/* Safari clips the visible axis of `overflow-x: clip`, which cut the
-   language flyout off at the bar. Drop the full-bleed background trick
-   from .content-body (the bar itself already paints edge to edge) so the
-   nav can stay unclipped without a horizontal scrollbar. */
-.landing-page-shell .VPNav {
-    overflow: visible;
-}
-
-.landing-page-shell .VPNavBar .content-body {
-    margin-right: 0;
-    padding-right: 0;
-}
-
-/* Anchor flyout menus flush under the bar, fully visible. */
-.landing-page-shell .VPNavBar .VPFlyout .menu {
-    top: 100%;
 }
 
 /* search trigger: flat Carbon field instead of the rounded VitePress pill */

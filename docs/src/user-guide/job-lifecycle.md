@@ -107,7 +107,7 @@ flowchart TD
     State -->|Queued| QueuedReason{Reason?}
     QueuedReason -->|WaitingForDependency| Dep[Check parent jobs<br/>gqueue -t]
     QueuedReason -->|WaitingForGpu| GpuRes[Check GPU availability<br/>ginfo]
-    QueuedReason -->|WaitingForMemory| MemRes[Check host memory pressure<br/>gqueue --format JOBID,NAME,ST,MEMORY,NODELIST(REASON)]
+    QueuedReason -->|WaitingForMemory| MemRes["Check host memory pressure<br/>gqueue --format 'JOBID,NAME,ST,MEMORY,NODELIST(REASON)'"]
     QueuedReason -->|WaitingForResources| Res[Check reservations/group limits<br/>ginfo]
     Dep --> Recheck([Recheck later])
     Res --> Recheck

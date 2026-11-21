@@ -107,7 +107,7 @@ flowchart TD
     State -->|Queued| QueuedReason{原因？}
     QueuedReason -->|WaitingForDependency| Dep[检查父任务<br/>gqueue -t]
     QueuedReason -->|WaitingForGpu| GpuRes[检查 GPU 可用性<br/>ginfo]
-    QueuedReason -->|WaitingForMemory| MemRes[检查主机内存压力<br/>gqueue --format JOBID,NAME,ST,MEMORY,NODELIST(REASON)]
+    QueuedReason -->|WaitingForMemory| MemRes["检查主机内存压力<br/>gqueue --format 'JOBID,NAME,ST,MEMORY,NODELIST(REASON)'"]
     QueuedReason -->|WaitingForResources| Res[检查预约或组并发限制<br/>ginfo]
     Dep --> Recheck([稍后再检查])
     Res --> Recheck
