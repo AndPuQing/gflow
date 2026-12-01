@@ -184,6 +184,33 @@ async fn scheduler_trigger_handler_with_debounce(
     }
 }
 
+/// Explain a scheduling pass that started nothing while jobs are still queued.
+fn log_idle_scheduling_pass(scheduler: &gflow::core::scheduler::Scheduler) {
+    let mut queued = 0usize;
+    let mut top: Option<&gflow::core::job::JobRuntime> = None;
+    for rt in scheduler
+        .job_runtimes()
+        .iter()
+        .filter(|rt| rt.state == JobState::Queued)
+    {
+        queued += 1;
+        if top.is_none_or(|best| rt.priority > best.priority) {
+            top = Some(rt);
+        }
+    }
+    let Some(top) = top else {
+        return;
+    };
+    tracing::debug!(
+        queued,
+        available_gpus = ?scheduler.get_available_gpu_slots(),
+        top_job_id = top.id,
+        top_job_priority = top.priority,
+        top_job_reason = ?top.reason,
+        "Scheduling pass started no jobs"
+    );
+}
+
 /// Trigger job scheduling
 pub(super) async fn trigger_scheduling(state: &SharedState, event_bus: &Arc<EventBus>) {
     let scheduling_span = tracing::info_span!("trigger_scheduling");
@@ -191,15 +218,26 @@ pub(super) async fn trigger_scheduling(state: &SharedState, event_bus: &Arc<Even
     #[cfg(feature = "metrics")]
     let started_at = std::time::Instant::now();
 
-    // Step 1: Prepare jobs for execution (write lock - fast, no I/O)
+    // Step 1: Prepare jobs for execution (write lock - fast, only NVML queries)
     let jobs_to_execute = {
         let mut state_guard = state.write().await;
+        // `slot.available` is cached and only changes on a refresh. A job can
+        // start and end between two GPU monitor polls (e.g. it crashes on
+        // startup); the refresh done after starting it left its GPU marked
+        // busy, and the monitor never sees a change. Refresh before deciding so
+        // the pass triggered by the job's completion sees the GPU as free.
+        state_guard.refresh_gpu_slots();
+
         let off_hours_remaining = state_guard
             .off_hours
             .and_then(|window| window.remaining(SystemTime::now()));
         let jobs = state_guard
             .scheduler
             .prepare_jobs_for_execution_with_off_hours(off_hours_remaining);
+
+        if jobs.is_empty() && tracing::enabled!(tracing::Level::DEBUG) {
+            log_idle_scheduling_pass(&state_guard.scheduler);
+        }
 
         // CRITICAL: Immediately refresh GPU slots after allocation to prevent race condition
         // This ensures that if another scheduling trigger happens before the periodic
@@ -400,6 +438,69 @@ mod tests {
         assert_eq!(
             started.expect("Reservation release did not wake the scheduler"),
             Some(job_id)
+        );
+    }
+
+    /// Regression: an exclusive job that starts and fails before the GPU
+    /// monitor polls again must not leave its GPU looking busy to the
+    /// scheduling pass triggered by its completion.
+    #[tokio::test]
+    async fn job_failing_between_gpu_polls_frees_gpu_for_next_pass() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let (started_tx, mut started_rx) = mpsc::unbounded_channel();
+        let mut runtime = SchedulerRuntime::with_state_path(
+            Box::new(RecordingExecutor(started_tx)),
+            temp_dir.path().to_path_buf(),
+            None,
+            Default::default(),
+            Default::default(),
+            Default::default(),
+        )
+        .unwrap();
+        runtime.nvml = None;
+        runtime.fake_gpu_processes = Some(HashMap::from([("test-gpu".into(), Vec::new())]));
+        runtime.scheduler.update_gpu_slots(HashMap::from([(
+            "test-gpu".into(),
+            GPUSlot {
+                index: 0,
+                available: true,
+                total_memory_mb: None,
+                reason: None,
+            },
+        )]));
+
+        let (high, _, _) = runtime
+            .submit_job(
+                Job::builder()
+                    .gpus(1)
+                    .priority(10)
+                    .submitted_by("a")
+                    .build(),
+            )
+            .await
+            .unwrap();
+        let (low, _, _) = runtime
+            .submit_job(Job::builder().gpus(1).priority(3).submitted_by("a").build())
+            .await
+            .unwrap();
+
+        let state = Arc::new(RwLock::new(runtime));
+        let events = Arc::new(EventBus::new(8));
+
+        trigger_scheduling(&state, &events).await;
+        assert_eq!(started_rx.try_recv().ok(), Some(high));
+        assert!(started_rx.try_recv().is_err());
+
+        // Fail the running job the way `POST /jobs/{id}/fail` does, without
+        // the GPU monitor running in between.
+        assert!(state.write().await.explicit_fail_job(high).await);
+
+        trigger_scheduling(&state, &events).await;
+        assert_eq!(started_rx.try_recv().ok(), Some(low));
+        let state = state.read().await;
+        assert_eq!(
+            state.scheduler.get_job_runtime(low).map(|rt| rt.state),
+            Some(JobState::Running)
         );
     }
 

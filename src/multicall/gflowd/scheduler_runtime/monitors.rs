@@ -31,28 +31,40 @@ pub(super) async fn gpu_monitor_task(
     poll_interval: Duration,
 ) {
     let mut interval = tokio::time::interval(poll_interval);
-    let mut previous_gpu_states: HashMap<u32, bool> = HashMap::new();
+    let mut first_poll = true;
 
     loop {
         interval.tick().await;
 
-        let info = {
+        // Compare against the cached availability the scheduler last decided
+        // from, not against this monitor's previous reading: other code paths
+        // also refresh the slots, so a GPU can go busy and free again between
+        // two polls without this monitor's readings ever changing.
+        let changes = {
             let mut state_guard = state.write().await;
+            let before = gpu_availability(&state_guard.info());
             state_guard.refresh_gpu_slots();
-            state_guard.info()
+            gpu_availability(&state_guard.info())
+                .into_iter()
+                .filter(|(index, available)| first_poll || before.get(index) != Some(available))
+                .collect::<Vec<_>>()
         };
+        first_poll = false;
 
-        for gpu_info in &info.gpus {
-            let previous_available = previous_gpu_states.get(&gpu_info.index).copied();
-            if previous_available != Some(gpu_info.available) {
-                event_bus.publish(SchedulerEvent::GpuAvailabilityChanged {
-                    gpu_index: gpu_info.index,
-                    available: gpu_info.available,
-                });
-                previous_gpu_states.insert(gpu_info.index, gpu_info.available);
-            }
+        for (gpu_index, available) in changes {
+            event_bus.publish(SchedulerEvent::GpuAvailabilityChanged {
+                gpu_index,
+                available,
+            });
         }
     }
+}
+
+fn gpu_availability(info: &gflow::core::info::SchedulerInfo) -> HashMap<u32, bool> {
+    info.gpus
+        .iter()
+        .map(|gpu| (gpu.index, gpu.available))
+        .collect()
 }
 
 /// Zombie monitor task - probes job liveness through the configured executor

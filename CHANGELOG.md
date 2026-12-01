@@ -69,6 +69,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   uses (column, global, and row sorting).
 
 ### Fixed
+- **gflowd: queued jobs no longer stall after a job exits between GPU polls**:
+  if an exclusive job started and ended within one GPU poll interval (e.g. it
+  crashed on startup), its GPU stayed marked busy and the scheduling pass
+  triggered by its completion started nothing; the GPU monitor then saw no
+  change, so the queue waited until some unrelated event. The scheduler now
+  refreshes GPU availability before every pass, the GPU monitor detects
+  changes against the slot state the scheduler last used, and an idle pass
+  with queued jobs logs (at debug level) the free GPUs and the top blocked job.
 - **gbatch: `list`/`queue`/`status`/`log` no longer submit jobs**: the four
   query words were swallowed as `<SCRIPT_OR_COMMAND>` and each one enqueued a
   job that failed within a second while still printing
