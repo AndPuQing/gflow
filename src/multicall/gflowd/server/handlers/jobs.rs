@@ -1039,8 +1039,7 @@ pub(in crate::multicall::gflowd::server) async fn ignore_gpu_process(
     }
 
     let mut state = server_state.scheduler.write().await;
-    let available_before = state.gpu_available(request.gpu_index);
-    let result = state.ignore_gpu_process(request.gpu_index, request.pid);
+    let result = state.ignore_gpu_process(request.gpu_index, request.pid, &server_state.event_bus);
     let available_after = state.gpu_available(request.gpu_index);
     drop(state);
 
@@ -1052,16 +1051,6 @@ pub(in crate::multicall::gflowd::server) async fn ignore_gpu_process(
                 inserted,
                 "Manual GPU process ignore override updated"
             );
-            if let (Some(before), Some(after)) = (available_before, available_after) {
-                if before != after {
-                    server_state
-                        .event_bus
-                        .publish(SchedulerEvent::ManualGpuOverrideChanged {
-                            gpu_index: request.gpu_index,
-                            available: after,
-                        });
-                }
-            }
             (
                 StatusCode::OK,
                 Json(serde_json::json!({
@@ -1093,8 +1082,8 @@ pub(in crate::multicall::gflowd::server) async fn unignore_gpu_process(
     }
 
     let mut state = server_state.scheduler.write().await;
-    let available_before = state.gpu_available(request.gpu_index);
-    let removed = state.unignore_gpu_process(request.gpu_index, request.pid);
+    let removed =
+        state.unignore_gpu_process(request.gpu_index, request.pid, &server_state.event_bus);
     let available_after = state.gpu_available(request.gpu_index);
     drop(state);
 
@@ -1116,16 +1105,6 @@ pub(in crate::multicall::gflowd::server) async fn unignore_gpu_process(
         pid = request.pid,
         "Manual GPU process ignore override removed"
     );
-    if let (Some(before), Some(after)) = (available_before, available_after) {
-        if before != after {
-            server_state
-                .event_bus
-                .publish(SchedulerEvent::ManualGpuOverrideChanged {
-                    gpu_index: request.gpu_index,
-                    available: after,
-                });
-        }
-    }
 
     (
         StatusCode::OK,

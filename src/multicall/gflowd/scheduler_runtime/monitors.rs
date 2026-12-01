@@ -31,40 +31,11 @@ pub(super) async fn gpu_monitor_task(
     poll_interval: Duration,
 ) {
     let mut interval = tokio::time::interval(poll_interval);
-    let mut first_poll = true;
 
     loop {
         interval.tick().await;
-
-        // Compare against the cached availability the scheduler last decided
-        // from, not against this monitor's previous reading: other code paths
-        // also refresh the slots, so a GPU can go busy and free again between
-        // two polls without this monitor's readings ever changing.
-        let changes = {
-            let mut state_guard = state.write().await;
-            let before = gpu_availability(&state_guard.info());
-            state_guard.refresh_gpu_slots();
-            gpu_availability(&state_guard.info())
-                .into_iter()
-                .filter(|(index, available)| first_poll || before.get(index) != Some(available))
-                .collect::<Vec<_>>()
-        };
-        first_poll = false;
-
-        for (gpu_index, available) in changes {
-            event_bus.publish(SchedulerEvent::GpuAvailabilityChanged {
-                gpu_index,
-                available,
-            });
-        }
+        state.write().await.poll_gpu_availability(&event_bus);
     }
-}
-
-fn gpu_availability(info: &gflow::core::info::SchedulerInfo) -> HashMap<u32, bool> {
-    info.gpus
-        .iter()
-        .map(|gpu| (gpu.index, gpu.available))
-        .collect()
 }
 
 /// Zombie monitor task - probes job liveness through the configured executor
@@ -265,7 +236,7 @@ pub(super) async fn begin_time_monitor_task(
         state_guard.release_due_scheduled_jobs()
     };
     if !released.is_empty() {
-        super::event_loop::trigger_scheduling(&state, &event_bus).await;
+        super::event_loop::trigger_scheduling(&state, &event_bus, false).await;
     }
 
     loop {
@@ -299,7 +270,7 @@ pub(super) async fn begin_time_monitor_task(
                             // start immediately (the direct call avoids a fake
                             // "job submitted" event, which would fire
                             // webhooks/notifications for submitted jobs).
-                            super::event_loop::trigger_scheduling(&state, &event_bus).await;
+                            super::event_loop::trigger_scheduling(&state, &event_bus, false).await;
                         }
                     }
                     result = events.recv() => {
@@ -361,7 +332,7 @@ pub(super) async fn off_hours_monitor_task(
             }
             tokio::time::sleep(remaining).await;
         }
-        super::event_loop::trigger_scheduling(&state, &event_bus).await;
+        super::event_loop::trigger_scheduling(&state, &event_bus, false).await;
         now = SystemTime::now();
     }
 }
