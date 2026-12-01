@@ -108,7 +108,9 @@ pub async fn run_event_driven(
         ));
     }
 
+    let mut refresh_released_gpus = false;
     for outcome in recovery_outcomes {
+        refresh_released_gpus |= outcome.gpu_ids.as_ref().is_some_and(|ids| !ids.is_empty());
         event_bus.publish(SchedulerEvent::JobCompleted {
             job_id: outcome.job_id,
             final_state: outcome.final_state,
@@ -123,7 +125,7 @@ pub async fn run_event_driven(
     // Do not rely on the broadcast delivery race at startup to schedule retry
     // jobs. Run one scheduling pass directly after recovery; subsequent state
     // changes continue to use the event-driven trigger.
-    trigger_scheduling(&shared_state, &event_bus).await;
+    trigger_scheduling(&shared_state, &event_bus, refresh_released_gpus).await;
 
     // Wait for all handlers (they run forever)
     for handle in handles {
@@ -141,6 +143,7 @@ async fn scheduler_trigger_handler_with_debounce(
 ) {
     let mut debounce = tokio::time::interval(Duration::from_millis(100));
     let mut pending_schedule = false;
+    let mut refresh_released_gpus = false;
 
     loop {
         tokio::select! {
@@ -150,9 +153,12 @@ async fn scheduler_trigger_handler_with_debounce(
                         let handling_span = event.handling_span("scheduler_trigger_handler");
                         let _entered = handling_span.enter();
                         match event.event {
+                            SchedulerEvent::JobCompleted { gpu_ids, .. } => {
+                                pending_schedule = true;
+                                refresh_released_gpus |= gpu_ids.is_some_and(|ids| !ids.is_empty());
+                            }
                             SchedulerEvent::JobSubmitted { .. }
                             | SchedulerEvent::JobUpdated { .. }
-                            | SchedulerEvent::JobCompleted { .. }
                             | SchedulerEvent::JobTimedOut { .. }
                             | SchedulerEvent::GpuAvailabilityChanged { .. }
                             | SchedulerEvent::ManualGpuOverrideChanged { .. }
@@ -166,7 +172,8 @@ async fn scheduler_trigger_handler_with_debounce(
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
                         tracing::warn!(skipped, "Scheduler trigger handler lagged");
-                        pending_schedule = true; // Trigger scheduling to be safe
+                        pending_schedule = true;
+                        refresh_released_gpus = true;
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Closed) => {
                         tracing::info!("Event bus closed, scheduler trigger handler exiting");
@@ -176,8 +183,9 @@ async fn scheduler_trigger_handler_with_debounce(
             }
             _ = debounce.tick() => {
                 if pending_schedule {
-                    trigger_scheduling(&state, &event_bus).await;
+                    trigger_scheduling(&state, &event_bus, refresh_released_gpus).await;
                     pending_schedule = false;
+                    refresh_released_gpus = false;
                 }
             }
         }
@@ -212,7 +220,11 @@ fn log_idle_scheduling_pass(scheduler: &gflow::core::scheduler::Scheduler) {
 }
 
 /// Trigger job scheduling
-pub(super) async fn trigger_scheduling(state: &SharedState, event_bus: &Arc<EventBus>) {
+pub(super) async fn trigger_scheduling(
+    state: &SharedState,
+    event_bus: &Arc<EventBus>,
+    refresh_released_gpus: bool,
+) {
     let scheduling_span = tracing::info_span!("trigger_scheduling");
     let _entered = scheduling_span.enter();
     #[cfg(feature = "metrics")]
@@ -221,12 +233,18 @@ pub(super) async fn trigger_scheduling(state: &SharedState, event_bus: &Arc<Even
     // Step 1: Prepare jobs for execution (write lock - fast, only NVML queries)
     let jobs_to_execute = {
         let mut state_guard = state.write().await;
-        // `slot.available` is cached and only changes on a refresh. A job can
-        // start and end between two GPU monitor polls (e.g. it crashes on
-        // startup); the refresh done after starting it left its GPU marked
-        // busy, and the monitor never sees a change. Refresh before deciding so
-        // the pass triggered by the job's completion sees the GPU as free.
-        state_guard.refresh_gpu_slots();
+        let has_queued_gpu_jobs = state_guard
+            .job_ids_by_state(JobState::Queued)
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|&job_id| state_guard.scheduler.get_job_runtime(job_id))
+            .any(|rt| rt.gpus > 0);
+        let gpu_processes = if refresh_released_gpus || has_queued_gpu_jobs {
+            state_guard.observe_gpu_processes()
+        } else {
+            Vec::new()
+        };
+        state_guard.apply_gpu_process_observations(&gpu_processes);
 
         let off_hours_remaining = state_guard
             .off_hours
@@ -239,11 +257,12 @@ pub(super) async fn trigger_scheduling(state: &SharedState, event_bus: &Arc<Even
             log_idle_scheduling_pass(&state_guard.scheduler);
         }
 
-        // CRITICAL: Immediately refresh GPU slots after allocation to prevent race condition
-        // This ensures that if another scheduling trigger happens before the periodic
-        // GPU monitor runs, it will see the updated GPU availability
         if !jobs.is_empty() {
-            state_guard.refresh_gpu_slots();
+            // Make new allocations visible before releasing the write lock.
+            // The driver sample remains the same for this scheduling pass.
+            if jobs.iter().any(|job| job.gpus > 0) {
+                state_guard.apply_gpu_process_observations(&gpu_processes);
+            }
             // prepare_jobs_for_execution mutates job state/resources, so we must persist
             state_guard.mark_dirty();
         }
@@ -315,6 +334,7 @@ pub(super) async fn trigger_scheduling(state: &SharedState, event_bus: &Arc<Even
 
     // Step 3: Handle failures (write lock - brief)
     if !execution_results.is_empty() {
+        let mut failed_jobs = Vec::new();
         let mut retried_jobs = Vec::new();
         let mut state_guard = state.write().await;
         for (job_id, result) in &execution_results {
@@ -322,16 +342,22 @@ pub(super) async fn trigger_scheduling(state: &SharedState, event_bus: &Arc<Even
                 continue;
             }
 
-            let Some((had_gpus, was_running)) = (|| {
-                let rt = state_guard.scheduler.get_job_runtime_mut(*job_id)?;
-                Some((rt.gpu_ids.take().is_some(), rt.state == JobState::Running))
-            })() else {
+            let Some(rt) = state_guard.scheduler.get_job_runtime_mut(*job_id) else {
                 continue;
             };
+            let gpu_ids = rt.gpu_ids.take();
+            let had_gpus = gpu_ids.is_some();
+            let memory_mb = rt.memory_limit_mb;
 
-            if was_running {
-                if let Some(Some(new_job_id)) = state_guard.fail_job(*job_id).await {
-                    retried_jobs.push(new_job_id);
+            if rt.state == JobState::Running {
+                if let Some(retry_job_id) = state_guard.fail_job(*job_id).await {
+                    failed_jobs.push(SchedulerEvent::JobCompleted {
+                        job_id: *job_id,
+                        final_state: JobState::Failed,
+                        gpu_ids,
+                        memory_mb,
+                    });
+                    retried_jobs.extend(retry_job_id);
                 }
             }
 
@@ -341,6 +367,9 @@ pub(super) async fn trigger_scheduling(state: &SharedState, event_bus: &Arc<Even
         }
         drop(state_guard);
 
+        for event in failed_jobs {
+            event_bus.publish(event);
+        }
         for job_id in retried_jobs {
             event_bus.publish(SchedulerEvent::JobSubmitted { job_id });
         }
@@ -441,16 +470,13 @@ mod tests {
         );
     }
 
-    /// Regression: an exclusive job that starts and fails before the GPU
-    /// monitor polls again must not leave its GPU looking busy to the
-    /// scheduling pass triggered by its completion.
-    #[tokio::test]
-    async fn job_failing_between_gpu_polls_frees_gpu_for_next_pass() {
-        let temp_dir = tempfile::tempdir().unwrap();
-        let (started_tx, mut started_rx) = mpsc::unbounded_channel();
+    fn runtime_with_gpu(
+        state_dir: PathBuf,
+        started_tx: mpsc::UnboundedSender<u32>,
+    ) -> SchedulerRuntime {
         let mut runtime = SchedulerRuntime::with_state_path(
             Box::new(RecordingExecutor(started_tx)),
-            temp_dir.path().to_path_buf(),
+            state_dir,
             None,
             Default::default(),
             Default::default(),
@@ -468,6 +494,17 @@ mod tests {
                 reason: None,
             },
         )]));
+        runtime
+    }
+
+    /// Regression: an exclusive job that starts and fails before the GPU
+    /// monitor polls again must not leave its GPU looking busy to the
+    /// scheduling pass triggered by its completion.
+    #[tokio::test]
+    async fn job_failing_between_gpu_polls_frees_gpu_for_next_pass() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let (started_tx, mut started_rx) = mpsc::unbounded_channel();
+        let mut runtime = runtime_with_gpu(temp_dir.path().to_path_buf(), started_tx);
 
         let (high, _, _) = runtime
             .submit_job(
@@ -487,21 +524,106 @@ mod tests {
         let state = Arc::new(RwLock::new(runtime));
         let events = Arc::new(EventBus::new(8));
 
-        trigger_scheduling(&state, &events).await;
+        trigger_scheduling(&state, &events, false).await;
         assert_eq!(started_rx.try_recv().ok(), Some(high));
         assert!(started_rx.try_recv().is_err());
+        assert_eq!(state.read().await.gpu_available(0), Some(false));
 
         // Fail the running job the way `POST /jobs/{id}/fail` does, without
         // the GPU monitor running in between.
         assert!(state.write().await.explicit_fail_job(high).await);
 
-        trigger_scheduling(&state, &events).await;
+        trigger_scheduling(&state, &events, true).await;
         assert_eq!(started_rx.try_recv().ok(), Some(low));
         let state = state.read().await;
         assert_eq!(
             state.scheduler.get_job_runtime(low).map(|rt| rt.state),
             Some(JobState::Running)
         );
+    }
+
+    #[tokio::test]
+    async fn gpu_monitor_wakes_queued_job_when_lingering_process_exits() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let (started_tx, mut started_rx) = mpsc::unbounded_channel();
+        let mut runtime = runtime_with_gpu(temp_dir.path().to_path_buf(), started_tx);
+        let (first, _) = runtime.scheduler.submit_job(
+            Job::builder()
+                .gpus(1)
+                .priority(10)
+                .submitted_by("a")
+                .build(),
+        );
+        let (second, _) = runtime
+            .scheduler
+            .submit_job(Job::builder().gpus(1).priority(3).submitted_by("a").build());
+        let events = Arc::new(EventBus::new(8));
+        runtime.poll_gpu_availability(&events);
+        let state = Arc::new(RwLock::new(runtime));
+
+        trigger_scheduling(&state, &events, false).await;
+        assert_eq!(started_rx.try_recv().ok(), Some(first));
+        {
+            let mut runtime = state.write().await;
+            runtime.fake_gpu_processes = Some(HashMap::from([("test-gpu".into(), vec![123])]));
+            assert!(runtime.explicit_fail_job(first).await);
+        }
+        trigger_scheduling(&state, &events, true).await;
+        assert!(started_rx.try_recv().is_err());
+
+        let scheduler = tokio::spawn(scheduler_trigger_handler_with_debounce(
+            events.subscribe(),
+            Arc::clone(&state),
+            Arc::clone(&events),
+        ));
+        {
+            let mut runtime = state.write().await;
+            runtime.fake_gpu_processes = Some(HashMap::from([("test-gpu".into(), vec![])]));
+            runtime.poll_gpu_availability(&events);
+        }
+
+        let started = tokio::time::timeout(Duration::from_secs(3), started_rx.recv()).await;
+        scheduler.abort();
+        assert_eq!(started.unwrap(), Some(second));
+    }
+
+    #[tokio::test]
+    async fn unignore_refresh_wakes_queued_job_before_the_monitor_polls() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let (started_tx, mut started_rx) = mpsc::unbounded_channel();
+        let mut runtime = runtime_with_gpu(temp_dir.path().to_path_buf(), started_tx);
+        runtime.fake_gpu_processes = Some(HashMap::from([("test-gpu".into(), vec![123])]));
+        let (job_id, _) = runtime
+            .scheduler
+            .submit_job(Job::builder().gpus(1).submitted_by("a").build());
+        let events = Arc::new(EventBus::new(8));
+        runtime.poll_gpu_availability(&events);
+        let state = Arc::new(RwLock::new(runtime));
+
+        trigger_scheduling(&state, &events, false).await;
+        assert!(started_rx.try_recv().is_err());
+        let mut availability_events = events.subscribe();
+        let scheduler = tokio::spawn(scheduler_trigger_handler_with_debounce(
+            events.subscribe(),
+            Arc::clone(&state),
+            Arc::clone(&events),
+        ));
+        {
+            let mut runtime = state.write().await;
+            runtime.fake_gpu_processes = Some(HashMap::from([("test-gpu".into(), vec![])]));
+            assert!(!runtime.unignore_gpu_process(0, 123, &events));
+            assert!(matches!(
+                availability_events.try_recv().unwrap().event,
+                SchedulerEvent::GpuAvailabilityChanged {
+                    gpu_index: 0,
+                    available: true
+                }
+            ));
+        }
+
+        let started = tokio::time::timeout(Duration::from_secs(3), started_rx.recv()).await;
+        scheduler.abort();
+        assert_eq!(started.unwrap(), Some(job_id));
     }
 
     #[tokio::test]

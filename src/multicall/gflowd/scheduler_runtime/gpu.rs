@@ -1,27 +1,28 @@
+use super::super::events::{EventBus, SchedulerEvent};
 use super::*;
 
 /// Compute PIDs NVML reports on one GPU, or why the query failed.
-type GpuProcessObservation = (GpuUuid, Result<Vec<u32>, String>);
+pub(super) type GpuProcessObservation = (GpuUuid, Result<Vec<u32>, String>);
 
 impl SchedulerRuntime {
     /// Snapshot the compute processes NVML reports on each managed GPU.
     ///
-    /// Returns `None` when there is no GPU process information at all (no
-    /// NVML, or the device count query failed); slots are then left as-is.
-    fn observe_gpu_processes(&self) -> Option<Vec<GpuProcessObservation>> {
+    /// An empty observation leaves the cached slots as they are.
+    pub(super) fn observe_gpu_processes(&self) -> Vec<GpuProcessObservation> {
         #[cfg(test)]
         if let Some(fake) = &self.fake_gpu_processes {
-            return Some(
-                fake.iter()
-                    .map(|(uuid, pids)| (uuid.clone(), Ok(pids.clone())))
-                    .collect(),
-            );
+            return fake
+                .iter()
+                .map(|(uuid, pids)| (uuid.clone(), Ok(pids.clone())))
+                .collect();
         }
 
-        let nvml = self.nvml.as_ref()?;
+        let Some(nvml) = &self.nvml else {
+            return Vec::new();
+        };
         let Ok(device_count) = nvml.device_count() else {
             tracing::warn!("Failed to query NVML device count during GPU refresh");
-            return None;
+            return Vec::new();
         };
 
         let mut observations = Vec::new();
@@ -40,19 +41,18 @@ impl SchedulerRuntime {
                 .map_err(|error| format!("{error:?}"));
             observations.push((uuid, processes));
         }
-        Some(observations)
+        observations
     }
 
-    /// Recompute each slot's `available` flag from running jobs and the GPU
-    /// processes NVML currently reports.
-    ///
-    /// `slot.available` is a cached value that the scheduler reads directly, so
-    /// call this before every scheduling decision; otherwise a GPU freed since
-    /// the last refresh still looks busy.
-    pub(super) fn refresh_gpu_slots(&mut self) {
-        let Some(observations) = self.observe_gpu_processes() else {
-            return;
-        };
+    /// Apply a GPU process sample to the current running jobs and report slot changes.
+    pub(super) fn apply_gpu_process_observations(
+        &mut self,
+        observations: &[GpuProcessObservation],
+    ) -> HashMap<u32, bool> {
+        let mut changes = HashMap::new();
+        if observations.is_empty() {
+            return changes;
+        }
 
         let mut running_shared_gpu_indices = HashSet::new();
         let mut running_exclusive_gpu_indices = HashSet::new();
@@ -84,16 +84,18 @@ impl SchedulerRuntime {
         let ignored_snapshot = self.ignored_gpu_processes.clone();
         let mut active_ignored = ignored_snapshot.clone();
         for (uuid, processes) in observations {
-            let Some(slot) = self.scheduler.gpu_slots_mut().get_mut(&uuid) else {
+            let Some(slot) = self.scheduler.gpu_slots_mut().get_mut(uuid) else {
                 continue;
             };
 
+            let was_available = slot.available;
             let occupied_by_exclusive = running_exclusive_gpu_indices.contains(&slot.index);
             let occupied_by_shared = running_shared_gpu_indices.contains(&slot.index);
             let slot_index = slot.index;
 
             match processes {
-                Ok(mut unmanaged_pids) => {
+                Ok(processes) => {
+                    let mut unmanaged_pids = processes.clone();
                     unmanaged_pids.sort_unstable();
                     unmanaged_pids.dedup();
 
@@ -158,8 +160,53 @@ impl SchedulerRuntime {
                     };
                 }
             }
+
+            if slot.available != was_available {
+                changes.insert(slot_index, slot.available);
+            }
         }
         self.ignored_gpu_processes = active_ignored;
+        changes
+    }
+
+    fn refresh_gpu_slots(&mut self) -> HashMap<u32, bool> {
+        let observations = self.observe_gpu_processes();
+        self.apply_gpu_process_observations(&observations)
+    }
+
+    pub(super) fn poll_gpu_availability(&mut self, event_bus: &EventBus) {
+        let mut changes = self.refresh_gpu_slots();
+        // A scheduling pass can update a slot between polls. Include those
+        // changes along with any transitions discovered by this poll.
+        for slot in self.scheduler.gpu_slots_mut().values() {
+            if self.reported_gpu_availability.get(&slot.index) != Some(&slot.available) {
+                changes.insert(slot.index, slot.available);
+            }
+        }
+        self.publish_gpu_availability_changes(event_bus, changes, None);
+    }
+
+    fn publish_gpu_availability_changes(
+        &mut self,
+        event_bus: &EventBus,
+        changes: HashMap<u32, bool>,
+        override_gpu_index: Option<u32>,
+    ) {
+        for (gpu_index, available) in changes {
+            self.reported_gpu_availability.insert(gpu_index, available);
+            let event = if override_gpu_index == Some(gpu_index) {
+                SchedulerEvent::ManualGpuOverrideChanged {
+                    gpu_index,
+                    available,
+                }
+            } else {
+                SchedulerEvent::GpuAvailabilityChanged {
+                    gpu_index,
+                    available,
+                }
+            };
+            event_bus.publish(event);
+        }
     }
 
     fn current_compute_processes_on_gpu(&self, gpu_index: u32) -> Result<Vec<u32>> {
@@ -189,7 +236,12 @@ impl SchedulerRuntime {
         Ok(pids)
     }
 
-    pub fn ignore_gpu_process(&mut self, gpu_index: u32, pid: u32) -> Result<bool> {
+    pub fn ignore_gpu_process(
+        &mut self,
+        gpu_index: u32,
+        pid: u32,
+        event_bus: &EventBus,
+    ) -> Result<bool> {
         let current_pids = self.current_compute_processes_on_gpu(gpu_index)?;
         if !current_pids.contains(&pid) {
             anyhow::bail!("PID {} is not currently running on GPU {}", pid, gpu_index);
@@ -198,15 +250,17 @@ impl SchedulerRuntime {
         let inserted = self
             .ignored_gpu_processes
             .insert(IgnoredGpuProcess { gpu_index, pid });
-        self.refresh_gpu_slots();
+        let changes = self.refresh_gpu_slots();
+        self.publish_gpu_availability_changes(event_bus, changes, inserted.then_some(gpu_index));
         Ok(inserted)
     }
 
-    pub fn unignore_gpu_process(&mut self, gpu_index: u32, pid: u32) -> bool {
+    pub fn unignore_gpu_process(&mut self, gpu_index: u32, pid: u32, event_bus: &EventBus) -> bool {
         let removed = self
             .ignored_gpu_processes
             .remove(&IgnoredGpuProcess { gpu_index, pid });
-        self.refresh_gpu_slots();
+        let changes = self.refresh_gpu_slots();
+        self.publish_gpu_availability_changes(event_bus, changes, removed.then_some(gpu_index));
         removed
     }
 
