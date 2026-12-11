@@ -87,6 +87,22 @@ gbatch --gpus 1 --shared --gpu-memory 20G python train.py
 - `--shared` 必须配合每卡显存上限 `--gpu-memory`（别名：`--max-gpu-mem`）。
 - `--memory`（`--max-mem`）仍然表示主机内存，不是 GPU 显存。
 
+### 可选的 NVIDIA GPU 启动阈值
+
+在 `gflow.toml` 中添加下列配置即可启用检查。两个阈值都必须是 1 到 100 之间的整数。
+
+```toml
+[daemon.gpu_admission]
+max_utilization_percent = 50
+max_memory_used_percent = 60
+```
+
+`gflowd` 在选卡前采集整张卡的利用率和已用显存比例，并在调用执行器前逐张复检已分配的 GPU。每张卡的两项读数都必须严格低于对应阈值。读数达到阈值或无法获取时，该卡无法通过检查。
+
+例如，一个任务申请两张卡。如果其中一张卡在启动前复检时达到阈值，调度器会释放两张卡的本轮分配，让原任务回到队列并显示 `WaitingForGpu`。后续调度会重新选卡。预分配期间，任务可能短暂显示为 `Running`，此时任务进程尚未启动。
+
+阈值只在启动时生效。共享任务还需满足各卡的显存请求。
+
 ### GPU 可见性
 
 ```bash

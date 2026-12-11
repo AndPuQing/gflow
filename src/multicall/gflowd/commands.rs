@@ -45,6 +45,9 @@ pub fn validate_daemon_startup_config(
     options: &DaemonStartOptions<'_>,
 ) -> Result<()> {
     let config = gflow::config::load_config(config_path.as_ref())?;
+    if let Some(limits) = config.daemon.gpu_admission {
+        limits.validate()?;
+    }
     let gpu_poll_interval_secs = options
         .gpu_poll_interval_secs
         .unwrap_or(config.daemon.gpu_poll_interval_secs);
@@ -175,6 +178,9 @@ pub async fn handle_commands(
             down::handle_down().await?;
         }
         Commands::Restart(daemon_overrides) => {
+            let options =
+                DaemonStartOptions::from_overrides(config_path, &daemon_overrides, verbosity);
+            validate_daemon_startup_config(config_path, &options)?;
             down::handle_down().await?;
             up::handle_up(config_path, daemon_overrides, verbosity).await?;
         }
@@ -305,6 +311,38 @@ gpu_poll_interval_secs = 0
         assert!(error
             .to_string()
             .contains("Use a value of at least 1 second"));
+    }
+
+    #[test]
+    fn daemon_preflight_validates_gpu_admission_thresholds() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("gflow.toml");
+        let options = DaemonStartOptions {
+            config_path: Some(&path),
+            gpus: None,
+            gpu_allocation_strategy: None,
+            gpu_poll_interval_secs: None,
+            verbosity: Verbosity::new(0, 0),
+        };
+
+        for (utilization, memory, invalid_field) in [
+            (1, 100, None),
+            (0, 100, Some("max_utilization_percent")),
+            (1, 101, Some("max_memory_used_percent")),
+        ] {
+            std::fs::write(
+                &path,
+                format!(
+                    "[daemon.gpu_admission]\nmax_utilization_percent = {utilization}\nmax_memory_used_percent = {memory}\n"
+                ),
+            )
+            .unwrap();
+            let result = validate_daemon_startup_config(&Some(path.clone()), &options);
+            match invalid_field {
+                Some(field) => assert!(result.unwrap_err().to_string().contains(field)),
+                None => result.unwrap(),
+            }
+        }
     }
 
     #[test]

@@ -33,6 +33,9 @@ use tokio::sync::Semaphore;
 use tracing::Instrument;
 
 pub async fn run(config: gflow::config::Config) -> anyhow::Result<()> {
+    if let Some(limits) = config.daemon.gpu_admission {
+        limits.validate()?;
+    }
     let state_dir = gflow::paths::get_data_dir()?;
     let allowed_gpus = config.daemon.gpus.clone();
     let gpu_allocation_strategy = config.daemon.gpu_allocation_strategy;
@@ -71,6 +74,7 @@ pub async fn run(config: gflow::config::Config) -> anyhow::Result<()> {
         config.daemon.fair_share.clone(),
     )?;
     scheduler_runtime.configure_off_hours(&config)?;
+    scheduler_runtime.set_gpu_admission(config.daemon.gpu_admission);
     scheduler_runtime.set_state_saver(state_saver_handle.clone());
     scheduler_runtime.set_quota_baseline(config.quota.clone());
 

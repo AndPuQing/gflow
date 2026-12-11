@@ -622,6 +622,10 @@ impl Scheduler {
         self.refresh_available_memory();
     }
 
+    pub(crate) fn gpu_slots(&self) -> &HashMap<GpuUuid, GPUSlot> {
+        &self.gpu_slots
+    }
+
     /// Get a reference to gpu_slots for external access
     pub fn gpu_slots_mut(&mut self) -> &mut HashMap<GpuUuid, GPUSlot> {
         &mut self.gpu_slots

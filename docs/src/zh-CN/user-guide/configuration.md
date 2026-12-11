@@ -143,6 +143,8 @@ GPU 轮询间隔优先级（从高到低）：
 3. 配置文件（`daemon.gpu_poll_interval_secs = ...`）
 4. 默认：`10`
 
+守护进程还可以根据 NVIDIA GPU 的利用率和已用显存比例决定是否启动任务。[配置 GPU 启动阈值](./gpu-management#可选的-nvidia-gpu-启动阈值)
+
 #### 公平调度（Fair-Share）
 
 在共享工作站上，公平调度会重新排列排队中的作业，让近期消耗 GPU 时间更少的
