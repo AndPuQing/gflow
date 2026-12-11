@@ -14,6 +14,7 @@ pub use event_loop::run_event_driven;
 use super::state_saver::StateSaverHandle;
 use anyhow::{bail, Context, Result};
 use compact_str::CompactString;
+use gflow::config::GpuAdmissionConfig;
 use gflow::core::executor::{ExecutionResult, ExecutionStatus, Executor};
 use gflow::core::gpu::{GPUSlot, GpuUuid};
 use gflow::core::info::IgnoredGpuProcess;
@@ -56,10 +57,12 @@ pub struct SchedulerRuntime {
     projects_config: gflow::config::ProjectsConfig,
     off_hours: Option<OffHoursWindow>,
     nvml: Option<Nvml>,
-    executor: Arc<dyn Executor>, // Shared executor for lock-free job execution
-    dirty: bool,                 // Tracks if state has changed since last save
+    gpu_admission: Option<GpuAdmissionConfig>,
+    retry_gpu_admission: bool,
+    executor: Arc<dyn Executor>,
+    dirty: bool,                           // Tracks if state has changed since last save
     state_saver: Option<StateSaverHandle>, // Handle for async background state persistence
-    state_writable: bool,        // False when state load/migration failed
+    state_writable: bool,                  // False when state load/migration failed
     state_load_error: Option<String>,
     state_backup_path: Option<PathBuf>,
     journal_path: PathBuf,
@@ -71,6 +74,8 @@ pub struct SchedulerRuntime {
     /// Test-only stand-in for NVML: compute PIDs per GPU UUID.
     #[cfg(test)]
     fake_gpu_processes: Option<HashMap<GpuUuid, Vec<u32>>>,
+    #[cfg(test)]
+    fake_gpu_sample: Option<gpu::FakeGpuSampler>,
 }
 
 impl SchedulerRuntime {
@@ -172,6 +177,8 @@ impl SchedulerRuntime {
             projects_config,
             off_hours: None,
             nvml,
+            gpu_admission: None,
+            retry_gpu_admission: false,
             executor: executor_arc,
             dirty: false,
             state_saver: None,
@@ -186,6 +193,8 @@ impl SchedulerRuntime {
             reported_gpu_availability: HashMap::new(),
             #[cfg(test)]
             fake_gpu_processes: None,
+            #[cfg(test)]
+            fake_gpu_sample: None,
         };
         runtime.load_state();
         runtime.init_journal();

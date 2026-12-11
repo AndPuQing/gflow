@@ -48,6 +48,9 @@ pub struct DaemonConfig {
     #[serde(default = "default_gpu_poll_interval_secs")]
     #[serde(skip_serializing_if = "is_default_gpu_poll_interval_secs")]
     pub gpu_poll_interval_secs: u64,
+    /// Device-wide NVML thresholds for launching GPU jobs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpu_admission: Option<GpuAdmissionConfig>,
     /// Fair-share scheduling settings.
     #[serde(default)]
     #[serde(skip_serializing_if = "FairShareConfig::is_default")]
@@ -55,6 +58,27 @@ pub struct DaemonConfig {
     /// Daily window in which off-hours jobs may start.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub off_hours: Option<OffHoursConfig>,
+}
+
+#[derive(Deserialize, Serialize, Debug, Clone, Copy)]
+pub struct GpuAdmissionConfig {
+    pub max_utilization_percent: u32,
+    pub max_memory_used_percent: u32,
+}
+
+impl GpuAdmissionConfig {
+    pub fn validate(self) -> anyhow::Result<()> {
+        for (field, value) in [
+            ("max_utilization_percent", self.max_utilization_percent),
+            ("max_memory_used_percent", self.max_memory_used_percent),
+        ] {
+            anyhow::ensure!(
+                (1..=100).contains(&value),
+                "daemon.gpu_admission.{field} must be between 1 and 100 (got {value})"
+            );
+        }
+        Ok(())
+    }
 }
 
 #[derive(Deserialize, Serialize, Debug, Clone)]
@@ -418,6 +442,7 @@ impl Default for DaemonConfig {
             gpus: None,
             gpu_allocation_strategy: GpuAllocationStrategy::default(),
             gpu_poll_interval_secs: default_gpu_poll_interval_secs(),
+            gpu_admission: None,
             fair_share: FairShareConfig::default(),
             off_hours: None,
         }

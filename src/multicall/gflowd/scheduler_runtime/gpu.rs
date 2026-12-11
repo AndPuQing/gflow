@@ -4,7 +4,98 @@ use super::*;
 /// Compute PIDs NVML reports on one GPU, or why the query failed.
 pub(super) type GpuProcessObservation = (GpuUuid, Result<Vec<u32>, String>);
 
+pub(super) type GpuAdmissionObservations = HashMap<u32, String>;
+
+pub(super) struct GpuSample {
+    pub utilization: u32,
+    pub memory_used: u64,
+    pub memory_total: u64,
+}
+
+#[cfg(test)]
+pub(super) type FakeGpuSampler = Box<dyn Fn(u32) -> Result<GpuSample> + Send + Sync>;
+
+impl GpuSample {
+    fn check(&self, limits: GpuAdmissionConfig) -> Result<(), String> {
+        if self.memory_total == 0 {
+            return Err("gpu_admission_sample_failed: zero total memory".into());
+        }
+        if self.utilization >= limits.max_utilization_percent
+            || u128::from(self.memory_used) * 100
+                >= u128::from(self.memory_total) * u128::from(limits.max_memory_used_percent)
+        {
+            return Err(format!(
+                "gpu_admission_threshold: utilization {}% (limit {}%), memory {}/{} bytes (limit {}%)",
+                self.utilization,
+                limits.max_utilization_percent,
+                self.memory_used,
+                self.memory_total,
+                limits.max_memory_used_percent,
+            ));
+        }
+        Ok(())
+    }
+}
+
 impl SchedulerRuntime {
+    pub(in crate::multicall::gflowd) fn set_gpu_admission(
+        &mut self,
+        limits: Option<GpuAdmissionConfig>,
+    ) {
+        self.gpu_admission = limits;
+    }
+
+    fn gpu_sample(&self, index: u32) -> Result<GpuSample> {
+        #[cfg(test)]
+        if let Some(sample) = &self.fake_gpu_sample {
+            return sample(index);
+        }
+
+        let device = self
+            .nvml
+            .as_ref()
+            .context("NVML is unavailable")?
+            .device_by_index(index)?;
+        let utilization = device.utilization_rates()?.gpu;
+        let memory = device.memory_info()?;
+        Ok(GpuSample {
+            utilization,
+            memory_used: memory.used,
+            memory_total: memory.total,
+        })
+    }
+
+    fn check_gpu_admission(&self, index: u32, limits: GpuAdmissionConfig) -> Result<(), String> {
+        self.gpu_sample(index)
+            .map_err(|error| format!("gpu_admission_sample_failed: {error}"))?
+            .check(limits)
+    }
+
+    pub(super) fn check_job_gpu_admission(&self, job: &Job) -> Result<(), String> {
+        if let (Some(limits), Some(indices)) = (self.gpu_admission, &job.gpu_ids) {
+            for &index in indices {
+                self.check_gpu_admission(index, limits)
+                    .map_err(|reason| format!("GPU {index}: {reason}"))?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn observe_gpu_admission(&self) -> GpuAdmissionObservations {
+        let Some(limits) = self.gpu_admission else {
+            return HashMap::new();
+        };
+        self.scheduler
+            .gpu_slots()
+            .values()
+            .filter_map(|slot| {
+                self.check_gpu_admission(slot.index, limits)
+                    .err()
+                    .map(|reason| (slot.index, reason))
+            })
+            .collect()
+    }
+
     /// Snapshot the compute processes NVML reports on each managed GPU.
     ///
     /// An empty observation leaves the cached slots as they are.
@@ -45,12 +136,13 @@ impl SchedulerRuntime {
     }
 
     /// Apply a GPU process sample to the current running jobs and report slot changes.
-    pub(super) fn apply_gpu_process_observations(
+    pub(super) fn apply_gpu_observations(
         &mut self,
         observations: &[GpuProcessObservation],
+        admission_failures: &GpuAdmissionObservations,
     ) -> HashMap<u32, bool> {
         let mut changes = HashMap::new();
-        if observations.is_empty() {
+        if observations.is_empty() && admission_failures.is_empty() {
             return changes;
         }
 
@@ -161,17 +253,34 @@ impl SchedulerRuntime {
                 }
             }
 
+            if let Some(reason) = admission_failures.get(&slot.index) {
+                block_gpu_admission(slot, reason);
+            }
             if slot.available != was_available {
                 changes.insert(slot_index, slot.available);
             }
         }
         self.ignored_gpu_processes = active_ignored;
+
+        // A GPU can lack process and telemetry observations, such as a
+        // synthetic slot on a host without NVML.
+        if !admission_failures.is_empty() {
+            for slot in self.scheduler.gpu_slots_mut().values_mut() {
+                if slot.available {
+                    if let Some(reason) = admission_failures.get(&slot.index) {
+                        block_gpu_admission(slot, reason);
+                        changes.insert(slot.index, false);
+                    }
+                }
+            }
+        }
         changes
     }
 
-    fn refresh_gpu_slots(&mut self) -> HashMap<u32, bool> {
+    pub(super) fn refresh_gpu_slots(&mut self) -> HashMap<u32, bool> {
         let observations = self.observe_gpu_processes();
-        self.apply_gpu_process_observations(&observations)
+        let admission = self.observe_gpu_admission();
+        self.apply_gpu_observations(&observations, &admission)
     }
 
     pub(super) fn poll_gpu_availability(&mut self, event_bus: &EventBus) {
@@ -184,6 +293,10 @@ impl SchedulerRuntime {
             }
         }
         self.publish_gpu_availability_changes(event_bus, changes, None);
+        if self.retry_gpu_admission && !self.scheduler.get_available_gpu_slots().is_empty() {
+            self.retry_gpu_admission = false;
+            event_bus.publish(SchedulerEvent::PeriodicHealthCheck);
+        }
     }
 
     fn publish_gpu_availability_changes(
@@ -272,6 +385,13 @@ impl SchedulerRuntime {
             .collect::<Vec<_>>();
         processes.sort_unstable();
         processes
+    }
+}
+
+fn block_gpu_admission(slot: &mut GPUSlot, reason: &str) {
+    if slot.available {
+        slot.available = false;
+        slot.reason = Some(reason.to_owned());
     }
 }
 

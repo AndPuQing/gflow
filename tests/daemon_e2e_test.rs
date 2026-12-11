@@ -310,6 +310,7 @@ impl TestSandbox {
                 gpus: None,
                 gpu_allocation_strategy: Default::default(),
                 gpu_poll_interval_secs: 10,
+                gpu_admission: None,
                 fair_share: Default::default(),
                 off_hours: None,
             },

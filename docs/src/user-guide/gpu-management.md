@@ -87,6 +87,20 @@ gbatch --gpus 1 --shared --gpu-memory 20G python train.py
 - `--shared` requires a per-GPU VRAM limit via `--gpu-memory` (alias: `--max-gpu-mem`).
 - `--memory` (`--max-mem`) is still host RAM, not GPU VRAM.
 
+### Optional NVIDIA Launch Thresholds
+
+```toml
+[daemon.gpu_admission]
+max_utilization_percent = 50
+max_memory_used_percent = 60
+```
+
+Set both limits to integers between 1 and 100. The daemon checks device-wide
+utilization and used VRAM before selecting GPUs and again before each launch.
+Both readings must be strictly below their limits on every assigned GPU.
+Unavailable measurements keep GPU jobs queued for a later poll. The thresholds
+apply only to launches. Shared GPU jobs also need enough declared VRAM.
+
 ### GPU Visibility
 
 ```bash

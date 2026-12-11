@@ -581,10 +581,7 @@ impl Scheduler {
         })()?;
 
         if transitioned {
-            self.update_group_running_count(group_id, old_state, next);
-            self.update_quota_running_usage(job_id, old_state, next);
-            self.update_state_jobs_index(job_id, old_state, next);
-            self.bump_ready_epoch(job_id);
+            self.index_job_state_transition(job_id, group_id, old_state, next);
 
             match next {
                 JobState::Queued => self.refresh_job_readiness(job_id),
@@ -608,6 +605,39 @@ impl Scheduler {
         reason: Option<JobStateReason>,
     ) -> Option<bool> {
         self.transition_job_state_internal(job_id, next, reason, true)
+    }
+
+    fn index_job_state_transition(
+        &mut self,
+        job_id: u32,
+        group_id: Option<uuid::Uuid>,
+        old_state: JobState,
+        next: JobState,
+    ) {
+        self.update_group_running_count(group_id, old_state, next);
+        self.update_quota_running_usage(job_id, old_state, next);
+        self.update_state_jobs_index(job_id, old_state, next);
+        self.bump_ready_epoch(job_id);
+    }
+
+    /// Return a reserved GPU job to the queue before its executor is invoked.
+    pub(crate) fn defer_gpu_dispatch(&mut self, job_id: u32) -> bool {
+        let Some(rt) = self.get_job_runtime_mut(job_id) else {
+            return false;
+        };
+        if rt.state != JobState::Running || rt.gpu_ids.as_ref().is_none_or(|ids| ids.is_empty()) {
+            return false;
+        }
+
+        let group_id = rt.group_id;
+        rt.state = JobState::Queued;
+        rt.reason = Some(Box::new(JobStateReason::WaitingForGpu));
+        rt.gpu_ids = None;
+        rt.started_at = None;
+        self.index_job_state_transition(job_id, group_id, JobState::Running, JobState::Queued);
+        self.refresh_job_readiness(job_id);
+        self.refresh_available_memory();
+        true
     }
 
     /// Maintain the per-user / per-project running usage index used for O(1)
