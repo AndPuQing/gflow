@@ -5,7 +5,7 @@
     "": {
       "name": "web",
       "dependencies": {
-        "@fontsource-variable/geist": "^5.2.8",
+        "@fontsource-variable/geist": "^6.0.0",
         "@tailwindcss/vite": "^4.2.4",
         "@tanstack/react-table": "^9.0.0",
         "class-variance-authority": "^0.7.1",
@@ -122,7 +122,7 @@
 
     "@floating-ui/utils": ["@floating-ui/utils@0.2.11", "https://mirrors.tencent.com/npm/@floating-ui/utils/-/utils-0.2.11.tgz", {}, "sha512-RiB/yIh78pcIxl6lLMG0CgBXAZ2Y0eVHqMPYugu+9U0AeT6YBeiJpf7lbdJNIugFP5SIjwNRgo4DhR1Qxi26Gg=="],
 
-    "@fontsource-variable/geist": ["@fontsource-variable/geist@5.2.8", "https://mirrors.tencent.com/npm/@fontsource-variable/geist/-/geist-5.2.8.tgz", {}, "sha512-cJ6m9e+8MQ5dCYJsLylfZrgBh6KkG4bOLckB35Tr9J/EqdkEM6QllH5PxqP1dhTvFup+HtMRPuz9xOjxXJggxw=="],
+    "@fontsource-variable/geist": ["@fontsource-variable/geist@6.0.0", "", {}, "sha512-c4kbxQHB3wrKnYqGk1TiaSLDe6UifVRBAEGjAYRHBBqNdTQDjC2CMbC7YWqkvpXh04NjxXfNAV1/8SoQZ0gQQg=="],
 
     "@hono/node-server": ["@hono/node-server@1.19.14", "https://mirrors.tencent.com/npm/@hono/node-server/-/node-server-1.19.14.tgz", { "peerDependencies": { "hono": "^4" } }, "sha512-GwtvgtXxnWsucXvbQXkRgqksiH2Qed37H9xHZocE5sA3N8O8O8/8FA3uclQXxXVzc9XBZuEOMK7+r02FmSpHtw=="],
 
