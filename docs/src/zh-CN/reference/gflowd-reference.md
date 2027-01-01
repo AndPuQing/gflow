@@ -67,7 +67,7 @@ gflowd init [--yes] [--force] [--advanced] [--gpus <indices>] [--host <host>] [-
 - `--host <host>`：守护进程地址，默认 `localhost`
 - `--port <port>`：守护进程端口，默认 `59000`
 - `--timezone <tz>`：写入配置的时区，例如 `Asia/Shanghai` 或 `UTC`；传 `local` 表示保持未设置
-- `--gpu-allocation-strategy <strategy>`：`sequential` 或 `random`
+- `--gpu-allocation-strategy <strategy>`：`topology`（默认）、`sequential` 或 `random`
 - `--gpu-poll-interval-secs <seconds>`：每隔 N 秒轮询一次 NVML 检查 GPU 占用变化（默认 `10`，最小 `1`）
 
 ### `gflowd start`
@@ -169,7 +169,7 @@ gflowd completion fish
 ## 说明
 
 - `--gpus` 控制调度器为新任务分配哪些 GPU。
-- `--gpu-allocation-strategy` 可选 `sequential` 或 `random`。
+- `--gpu-allocation-strategy` 可选 `topology`（默认）、`sequential` 或 `random`。
 - `--gpu-poll-interval-secs` 控制检测非 gflow GPU 占用变化的速度。
 - `start`、`reload`、`restart` 三个子命令都支持相同的 GPU 相关覆盖参数。
 - 在直接进程托管模式（无 systemd、无 tmux）下，daemon 会在运行时目录对

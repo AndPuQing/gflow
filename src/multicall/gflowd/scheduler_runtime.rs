@@ -21,6 +21,7 @@ use compact_str::CompactString;
 use gflow::config::GpuAdmissionConfig;
 use gflow::core::executor::{ExecutionResult, ExecutionStatus, Executor};
 use gflow::core::gpu::{GPUSlot, GpuUuid};
+use gflow::core::gpu_allocation::{GpuAllocationStrategy, GpuTopology};
 use gflow::core::info::IgnoredGpuProcess;
 use gflow::core::job::{GpuSharingMode, Job, JobSpec, JobState};
 use gflow::core::scheduler::{Scheduler, SchedulerBuilder};
@@ -101,15 +102,15 @@ impl SchedulerRuntime {
         executor: Box<dyn Executor>,
         state_dir: PathBuf,
         allowed_gpu_indices: Option<Vec<u32>>,
-        gpu_allocation_strategy: gflow::core::gpu_allocation::GpuAllocationStrategy,
+        gpu_allocation_strategy: GpuAllocationStrategy,
         projects_config: gflow::config::ProjectsConfig,
         fair_share: gflow::config::FairShareConfig,
     ) -> anyhow::Result<Self> {
         // Try to initialize NVML, but continue without it if it fails
-        let (nvml, gpu_slots) = match Self::init_nvml() {
+        let (nvml, gpu_slots, gpu_topology) = match Self::init_nvml() {
             Ok(nvml) => {
-                let gpu_slots = Self::get_gpus(&nvml);
-                (Some(nvml), gpu_slots)
+                let (slots, topology) = gpu::discover_gpus(&nvml, gpu_allocation_strategy);
+                (Some(nvml), slots, topology)
             }
             Err(e) => {
                 tracing::warn!(
@@ -130,9 +131,9 @@ impl SchedulerRuntime {
                             reason: None,
                         },
                     );
-                    (None, slots)
+                    (None, slots, GpuTopology::default())
                 } else {
-                    (None, HashMap::new())
+                    (None, HashMap::new(), GpuTopology::default())
                 }
             }
         };
@@ -178,7 +179,7 @@ impl SchedulerRuntime {
 
         let state_file = state_dir.join("state.json");
         let journal_path = state_dir.join("state.journal.jsonl");
-        let scheduler = SchedulerBuilder::new()
+        let mut scheduler = SchedulerBuilder::new()
             .with_executor(executor_for_scheduler)
             .with_gpu_slots(gpu_slots)
             .with_state_path(state_file)
@@ -188,6 +189,7 @@ impl SchedulerRuntime {
             .with_unified_memory(unified_memory)
             .with_fair_share(fair_share.enabled, fair_share.half_life_secs as f64)
             .build();
+        scheduler.gpu_topology = gpu_topology;
 
         let mut runtime = Self {
             scheduler,
@@ -489,31 +491,6 @@ impl SchedulerRuntime {
     ) -> Vec<&gflow::core::reservation::GpuReservation> {
         self.scheduler
             .list_reservations(user_filter, status_filter, active_only)
-    }
-
-    fn get_gpus(nvml: &Nvml) -> HashMap<GpuUuid, GPUSlot> {
-        let mut gpu_slots = HashMap::new();
-        let device_count = nvml.device_count().unwrap_or(0);
-        for i in 0..device_count {
-            if let Ok(device) = nvml.device_by_index(i) {
-                if let Ok(uuid) = device.uuid() {
-                    let total_memory_mb = device
-                        .memory_info()
-                        .ok()
-                        .map(|mi| mi.total / (1024_u64 * 1024_u64));
-                    gpu_slots.insert(
-                        uuid,
-                        GPUSlot {
-                            available: true,
-                            index: i,
-                            total_memory_mb,
-                            reason: None,
-                        },
-                    );
-                }
-            }
-        }
-        gpu_slots
     }
 }
 

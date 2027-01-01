@@ -92,7 +92,7 @@ pub fn daemon_start_args(options: &DaemonStartOptions<'_>) -> Result<Vec<String>
             .parse::<gflow::core::gpu_allocation::GpuAllocationStrategy>()
             .map_err(|_| {
                 anyhow!(
-                    "Invalid GPU allocation strategy '{}'. Use 'sequential' or 'random'.",
+                    "Invalid GPU allocation strategy '{}'. Use 'topology', 'sequential' or 'random'.",
                     strategy
                 )
             })?;

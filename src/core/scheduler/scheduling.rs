@@ -309,6 +309,7 @@ impl Scheduler {
                 // Filter out GPUs that are reserved by other users
                 let mut usable_gpus = self.filter_usable_gpus(&job_user, &available_gpus);
                 self.reorder_usable_gpus(job_id, &mut usable_gpus);
+                usable_gpus.dedup();
 
                 // Enforce sharing compatibility:
                 // - Shared jobs can use idle or shared-occupied GPUs, but never exclusive-occupied GPUs.
@@ -347,10 +348,13 @@ impl Scheduler {
                     continue;
                 }
 
-                let gpus_for_job: GpuIds = compatible_gpus
-                    .into_iter()
-                    .take(requested_gpu_count as usize)
-                    .collect();
+                let count = requested_gpu_count as usize;
+                let gpus_for_job = match self.gpu_allocation_strategy {
+                    GpuAllocationStrategy::Topology => {
+                        self.gpu_topology.select(&compatible_gpus, count)
+                    }
+                    _ => GpuIds::from_slice(&compatible_gpus[..count]),
+                };
                 let mut allocated_gpus = None;
                 if let Some(rt) = self.job_runtimes.get_mut(idx) {
                     rt.gpu_ids = Some(gpus_for_job.clone());
@@ -626,6 +630,8 @@ impl Scheduler {
 
     /// Update GPU slot availability
     pub fn update_gpu_slots(&mut self, new_slots: HashMap<GpuUuid, GPUSlot>) {
+        // New physical indices may belong to different devices.
+        self.gpu_topology = GpuTopology::default();
         self.gpu_slots = new_slots;
     }
 

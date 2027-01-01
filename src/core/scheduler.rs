@@ -1,6 +1,6 @@
 use crate::core::executor::Executor;
 use crate::core::gpu::{GPUSlot, GpuUuid};
-use crate::core::gpu_allocation::GpuAllocationStrategy;
+use crate::core::gpu_allocation::{GpuAllocationStrategy, GpuTopology};
 use crate::core::info::{GpuInfo, SchedulerInfo};
 use crate::core::job::{
     DependencyMode, GpuIds, GpuSharingMode, Job, JobRuntime, JobSpec, JobState, JobStateReason,
@@ -139,6 +139,8 @@ pub struct Scheduler {
     pub(crate) executor: Option<Box<dyn Executor>>,
     #[serde(skip)]
     pub(crate) gpu_slots: HashMap<GpuUuid, GPUSlot>,
+    #[serde(skip)]
+    pub(crate) gpu_topology: GpuTopology,
     #[serde(skip)]
     pub(crate) total_memory_mb: u64,
     #[serde(skip)]
@@ -685,6 +687,14 @@ mod tests {
             );
         }
 
+        scheduler.gpu_topology = GpuTopology::discover(4, |i, j| {
+            use crate::core::gpu_allocation::GpuLink;
+            if (i, j) == (2, 3) {
+                GpuLink::NvLink
+            } else {
+                GpuLink::System
+            }
+        });
         let job = JobBuilder::new()
             .submitted_by("alice")
             .run_dir("/tmp")
@@ -699,6 +709,55 @@ mod tests {
             scheduler.get_job(job_id).and_then(|j| j.gpu_ids),
             Some(GpuIds::from_iter([0, 1]))
         );
+    }
+
+    #[test]
+    fn topology_only_ranks_eligible_gpus_and_updates_occupancy_in_the_same_pass() {
+        use crate::core::gpu_allocation::GpuLink;
+        use crate::core::reservation::GpuSpec;
+        let mut scheduler = create_test_scheduler();
+        for index in 0..8 {
+            scheduler.gpu_slots.insert(
+                format!("GPU-{index}"),
+                GPUSlot {
+                    index,
+                    available: index != 1,
+                    total_memory_mb: Some(if index == 3 { 1024 } else { 8192 }),
+                    reason: None,
+                },
+            );
+        }
+        scheduler.set_allowed_gpu_indices(Some((1..8).collect()));
+        scheduler.reservations.push(GpuReservation {
+            id: 1,
+            user: "bob".into(),
+            gpu_spec: GpuSpec::Indices(vec![2]),
+            start_time: SystemTime::now() - Duration::from_secs(60),
+            duration: Duration::from_secs(3600),
+            status: ReservationStatus::Active,
+            created_at: SystemTime::now() - Duration::from_secs(120),
+            cancelled_at: None,
+        });
+        scheduler.gpu_topology = GpuTopology::discover(8, |i, j| match (i, j) {
+            (0..=3, _) => GpuLink::NvLink,
+            (5, 7) => GpuLink::SingleSwitch,
+            _ => GpuLink::System,
+        });
+        for shared in [true, false] {
+            scheduler.submit_job(
+                JobBuilder::new()
+                    .submitted_by("alice")
+                    .run_dir("/tmp")
+                    .gpus(2)
+                    .shared(shared)
+                    .gpu_memory_limit_mb(shared.then_some(4096))
+                    .build(),
+            );
+        }
+        let prepared = scheduler.prepare_jobs_for_execution();
+        assert_eq!(prepared.len(), 2);
+        assert_eq!(prepared[0].gpu_ids, Some(GpuIds::from_iter([5, 7])));
+        assert_eq!(prepared[1].gpu_ids, Some(GpuIds::from_iter([3, 4])));
     }
 
     #[test]

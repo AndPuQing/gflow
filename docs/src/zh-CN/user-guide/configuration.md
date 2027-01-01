@@ -23,7 +23,7 @@ gflowd init
 host = "localhost"
 port = 59000
 # gpus = [0, 2]
-# gpu_allocation_strategy = "sequential" # 或 "random"
+# gpu_allocation_strategy = "topology" # 也可选 "sequential" 或 "random"
 # gpu_poll_interval_secs = 10
 ```
 
@@ -73,10 +73,12 @@ gpus = [0, 2]
 
 ```toml
 [daemon]
-gpu_allocation_strategy = "sequential" # 默认
+gpu_allocation_strategy = "topology" # 默认
+# gpu_allocation_strategy = "sequential"
 # gpu_allocation_strategy = "random"
 ```
 
+- `topology` 优先为多卡任务选择连接紧密的 GPU 组合，详见 [GPU 管理](./gpu-management)。
 - `sequential`：按索引顺序分配（优先低编号 GPU）。
 - `random`：每次调度随机化可用 GPU 的选择顺序。
 
@@ -135,7 +137,7 @@ gctl show-gpus
 1. CLI 参数（`gflowd up --gpu-allocation-strategy ...`）
 2. 环境变量（`GFLOW_DAEMON__GPU_ALLOCATION_STRATEGY=...`）
 3. 配置文件（`daemon.gpu_allocation_strategy = "..."`）
-4. 默认：`sequential`
+4. 默认使用 `topology`。
 
 GPU 轮询间隔优先级（从高到低）：
 1. CLI 参数（`gflowd up --gpu-poll-interval-secs ...`）

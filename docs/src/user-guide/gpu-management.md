@@ -127,21 +127,23 @@ See also: [Configuration -> GPU Selection](./configuration#gpu-selection).
 
 ## Choose GPU Allocation Strategy
 
-When multiple GPUs are available for a job, you can choose how gflow selects them:
+The default `topology` strategy picks a well-connected set of available GPUs. For example, suppose GPU 0 is busy, GPUs 1 and 2 span NUMA nodes, and GPUs 2 and 3 share a PCIe switch. Then `gbatch -g 2 python train.py` gets GPUs 2 and 3.
 
-- `sequential` (default): picks lower indices first.
-- `random`: randomizes GPU selection order.
+At startup, `gflowd` queries NVML for bidirectional NVLink support and, on Linux, PCIe and NUMA distances. After applying device restrictions, reservations, occupancy and memory limits, the scheduler compares all pairs in each group. It minimizes unknown paths first, then cross-NUMA paths, then progressively favors closer PCIe connections and NVLink. Ties, single-GPU requests and missing topology data use the lowest eligible indices. Jobs never wait for a better topology.
+
+With up to 16 eligible GPUs, the scheduler searches for the best group across all combinations. On larger sets it starts with the closest pair and adds the GPU with the best connections to the group at each step. Topology estimates communication distance. Actual throughput also depends on bandwidth and the training framework.
+
+Explicit `sequential` (lowest indices first) and `random` (shuffled indices) settings still apply. To enable topology selection in an existing config, set the following option.
 
 ```toml
 [daemon]
-gpu_allocation_strategy = "sequential"
-# gpu_allocation_strategy = "random"
+gpu_allocation_strategy = "topology"
 ```
 
-Or override on daemon startup:
+You can override the config when starting the daemon.
 
 ```bash
-gflowd up --gpu-allocation-strategy random
+gflowd up --gpu-allocation-strategy topology
 ```
 
 ## Troubleshooting

@@ -299,7 +299,7 @@ impl Scheduler {
     /// Reorder candidate GPU indices according to configured allocation strategy.
     pub(super) fn reorder_usable_gpus(&self, job_id: u32, usable_gpus: &mut [u32]) {
         match self.gpu_allocation_strategy {
-            GpuAllocationStrategy::Sequential => {
+            GpuAllocationStrategy::Sequential | GpuAllocationStrategy::Topology => {
                 usable_gpus.sort_unstable();
             }
             GpuAllocationStrategy::Random => {

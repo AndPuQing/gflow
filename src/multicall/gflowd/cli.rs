@@ -49,7 +49,7 @@ pub struct DaemonOverrideArgs {
     #[arg(long, value_name = "INDICES")]
     pub gpus: Option<String>,
 
-    /// GPU allocation strategy: sequential or random
+    /// Choose topology (default), sequential or random GPU allocation
     #[arg(long, value_name = "STRATEGY")]
     pub gpu_allocation_strategy: Option<String>,
 

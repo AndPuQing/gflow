@@ -1,5 +1,77 @@
 use super::super::events::{EventBus, SchedulerEvent};
 use super::*;
+use gflow::core::gpu_allocation::GpuLink;
+use nvml_wrapper::enum_wrappers::device::{P2pCapabilitiesIndex, P2pStatus, TopologyLevel};
+
+/// Use the same handles for the UUID inventory and the topology snapshot.
+pub(super) fn discover_gpus(
+    nvml: &Nvml,
+    strategy: GpuAllocationStrategy,
+) -> (HashMap<GpuUuid, GPUSlot>, GpuTopology) {
+    let mut slots = HashMap::new();
+    let count = nvml.device_count().unwrap_or_else(|error| {
+        tracing::warn!(%error, "Could not enumerate GPUs");
+        0
+    });
+    let devices: Vec<_> = (0..count)
+        .map(|index| {
+            let device = nvml.device_by_index(index).and_then(|d| Ok((d.uuid()?, d)));
+            let (uuid, device) = device
+                .inspect_err(|error| {
+                    tracing::warn!(index, %error, "Skipping unavailable GPU");
+                })
+                .ok()?;
+            slots.insert(
+                uuid,
+                GPUSlot {
+                    index,
+                    available: true,
+                    total_memory_mb: device.memory_info().ok().map(|mi| mi.total / (1024 * 1024)),
+                    reason: None,
+                },
+            );
+            Some(device)
+        })
+        .collect();
+    if strategy != GpuAllocationStrategy::Topology || slots.len() < 2 {
+        return (slots, GpuTopology::default());
+    }
+
+    let topology = GpuTopology::discover(devices.len(), |i, j| {
+        let (Some(a), Some(b)) = (&devices[i], &devices[j]) else {
+            return GpuLink::Unknown;
+        };
+        // Common ancestry describes the PCI path, even for NVLink peers.
+        if matches!(
+            a.p2p_status(b, P2pCapabilitiesIndex::NvLink),
+            Ok(P2pStatus::Ok)
+        ) && matches!(
+            b.p2p_status(a, P2pCapabilitiesIndex::NvLink),
+            Ok(P2pStatus::Ok)
+        ) {
+            return GpuLink::NvLink;
+        }
+        #[cfg(target_os = "linux")]
+        let level = nvml
+            .topology_common_ancestor(a, b)
+            .inspect_err(|error| {
+                tracing::debug!(i, j, %error, "GPU topology unavailable for pair");
+            })
+            .ok();
+        #[cfg(not(target_os = "linux"))]
+        let level = None;
+        match level {
+            Some(TopologyLevel::Internal) => GpuLink::Internal,
+            Some(TopologyLevel::Single) => GpuLink::SingleSwitch,
+            Some(TopologyLevel::Multiple) => GpuLink::MultipleSwitches,
+            Some(TopologyLevel::HostBridge) => GpuLink::HostBridge,
+            Some(TopologyLevel::Node) => GpuLink::Node,
+            Some(TopologyLevel::System) => GpuLink::System,
+            None => GpuLink::Unknown,
+        }
+    });
+    (slots, topology)
+}
 
 /// Compute PIDs NVML reports on one GPU, or why the query failed.
 pub(super) type GpuProcessObservation = (GpuUuid, Result<Vec<u32>, String>);

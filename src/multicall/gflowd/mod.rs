@@ -97,7 +97,7 @@ pub async fn run(argv: Vec<OsString>) -> anyhow::Result<()> {
     if let Some(ref strategy) = gflowd.gpu_allocation_strategy_internal {
         config.daemon.gpu_allocation_strategy = strategy.parse().map_err(|_| {
             anyhow::anyhow!(
-                "Invalid GPU allocation strategy '{}'. Use 'sequential' or 'random'.",
+                "Invalid GPU allocation strategy '{}'. Use 'topology', 'sequential' or 'random'.",
                 strategy
             )
         })?;

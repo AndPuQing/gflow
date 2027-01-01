@@ -67,7 +67,7 @@ Options:
 - `--host <host>`: daemon host (default: `localhost`)
 - `--port <port>`: daemon port (default: `59000`)
 - `--timezone <tz>`: store a timezone like `Asia/Shanghai` or `UTC`; use `local` to leave it unset
-- `--gpu-allocation-strategy <strategy>`: `sequential` or `random`
+- `--gpu-allocation-strategy <strategy>`: `topology` (default), `sequential` or `random`
 - `--gpu-poll-interval-secs <seconds>`: poll NVML for GPU occupancy changes every N seconds (default: `10`, minimum: `1`)
 
 ### `gflowd start`
@@ -169,7 +169,7 @@ gflowd completion fish
 ## Notes
 
 - `--gpus` affects which GPUs the scheduler may allocate for new work.
-- `--gpu-allocation-strategy` accepts `sequential` or `random`.
+- `--gpu-allocation-strategy` accepts `topology` (default), `sequential` or `random`.
 - `--gpu-poll-interval-secs` controls how quickly unmanaged GPU occupancy changes are detected.
 - `gflowd start`, `reload`, and `restart` all accept the same GPU-related overrides.
 - In direct-process mode (no systemd, no tmux), the daemon holds an exclusive

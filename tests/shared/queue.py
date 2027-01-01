@@ -333,7 +333,11 @@ assert all(child.wait() == 0 for child in children)
 
     # No periodic GPU observation can rescue a missed notification here.
     cli("bob", "gflowd", "down")
-    cli("bob", "gflowd", "up", "--gpu-poll-interval-secs", "3600")
+    topology = BOB / "topology-calls"
+    cli("bob", "gflowd", "up", "--gpu-poll-interval-secs", "3600",
+        TEST_NVML_TOPOLOGY=str(topology))
+    probes = topology.read_bytes()
+    assert probes.count(b"n") == 29 and probes.count(b"p") == 27, probes
     cli("bob", "gctl", "quota", "set", "--user", "alice", "--max-running-jobs", "1")
     cli("alice", "gbatch", "sh", "-c", "touch live; exec sleep 100",
         GFLOW_EXECUTOR__TYPE="process")
@@ -355,6 +359,26 @@ assert all(child.wait() == 0 for child in children)
     wait(lambda: jobs()[23]["state"] == "Timeout", "deadline did not stop job", 5)
     print(f"PASS quota change, completion, cancel and timeout with hourly GPU sampling, "
           f"{delta} voluntary supervisor switches in 2s")
+
+    for job, indices in [(24, [2, 6]), (25, [0, 2, 4, 6]), (26, [0, 4])]:
+        if job == 26:
+            cli("bob", "gctl", "set-gpus", "0,1,3,4")
+        cli("alice", "gbatch", "-g", str(len(indices)), "sh", "-c", 'echo "$CUDA_VISIBLE_DEVICES"')
+        expect(job, "Finished")
+        devices = cli("alice", "gjob", "log", str(job)).strip()
+        assert devices == ",".join(f"GPU-test-{i}" for i in indices), devices
+    cli("bob", "gctl", "set-gpus", "all")
+    assert topology.read_bytes() == probes, "topology re-probed during dispatch"
+    print("PASS cached 8-GPU topology, NVLink, four GPUs on one NUMA node and restricted PCIe pair")
+
+    cli("bob", "gflowd", "down")
+    cli("bob", "gflowd", "up", "--gpu-poll-interval-secs", "3600",
+        "--gpu-allocation-strategy", "sequential", TEST_NVML_TOPOLOGY=str(topology))
+    cli("alice", "gbatch", "-g", "2", "sh", "-c", 'echo "$CUDA_VISIBLE_DEVICES"')
+    expect(27, "Finished")
+    assert cli("alice", "gjob", "log", "27").strip() == "GPU-test-0,GPU-test-1"
+    assert topology.read_bytes() == probes, "explicit sequential strategy probed topology"
+    print("PASS explicit sequential allocation bypasses topology after restart")
 
     cli("bob", "gctl", "approve", "--admin", "alice")
     cli("alice", "gctl", "revoke", "carol")

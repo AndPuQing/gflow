@@ -234,7 +234,9 @@ impl SchedulerRuntime {
             self.apply_loaded_scheduler(scheduler);
         }
 
-        self.reinitialize_runtime_resources();
+        // The hardware inventory and topology were discovered together at
+        // startup. Restoring jobs only changes the available host memory.
+        self.scheduler.refresh_available_memory();
     }
 
     pub(super) fn init_journal(&mut self) {
@@ -271,27 +273,6 @@ impl SchedulerRuntime {
     fn apply_loaded_scheduler(&mut self, loaded: Scheduler) {
         self.scheduler.apply_persisted_state(loaded);
         self.scheduler.rebuild_user_jobs_index();
-    }
-
-    fn reinitialize_runtime_resources(&mut self) {
-        match Self::init_nvml() {
-            Ok(nvml) => {
-                self.scheduler.update_gpu_slots(Self::get_gpus(&nvml));
-                self.nvml = Some(nvml);
-            }
-            Err(e) => {
-                tracing::warn!(
-                    "Failed to initialize NVML during state load: {}. Running without GPU support.",
-                    e
-                );
-                self.scheduler.update_gpu_slots(HashMap::new());
-                self.nvml = None;
-            }
-        }
-
-        let total_memory_mb = Self::get_total_system_memory_mb();
-        self.scheduler.update_memory(total_memory_mb);
-        self.scheduler.refresh_available_memory();
     }
 
     async fn append_journal_snapshot(&mut self) {
