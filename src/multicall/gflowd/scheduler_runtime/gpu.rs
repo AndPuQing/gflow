@@ -141,7 +141,25 @@ impl SchedulerRuntime {
         observations: &[GpuProcessObservation],
         admission_failures: &GpuAdmissionObservations,
     ) -> HashMap<u32, bool> {
+        let shared = self.is_shared();
         let mut changes = HashMap::new();
+        if shared {
+            // Missing samples and failed queries must never make a GPU
+            // available. The existing occupancy logic then applies leases.
+            let observed = observations
+                .iter()
+                .map(|(uuid, _)| uuid)
+                .collect::<HashSet<_>>();
+            for (uuid, slot) in self.scheduler.gpu_slots_mut() {
+                if !observed.contains(uuid) {
+                    if slot.available {
+                        changes.insert(slot.index, false);
+                    }
+                    slot.available = false;
+                    slot.reason = Some("nvml_query_failed".to_string());
+                }
+            }
+        }
         if observations.is_empty() && admission_failures.is_empty() {
             return changes;
         }
@@ -149,16 +167,19 @@ impl SchedulerRuntime {
         let mut running_shared_gpu_indices = HashSet::new();
         let mut running_exclusive_gpu_indices = HashSet::new();
 
-        for rt in self
-            .scheduler
-            .job_runtimes()
-            .iter()
-            .filter(|rt| rt.state == JobState::Running)
-        {
+        for &id in self.job_ids_by_state(JobState::Running).unwrap_or_default() {
+            let Some(rt) = self.scheduler.get_job_runtime(id) else {
+                continue;
+            };
             let Some(gpu_ids) = rt.gpu_ids.as_ref() else {
                 continue;
             };
 
+            #[cfg(target_os = "linux")]
+            if shared && self.uncertain_grant(rt.id) {
+                running_exclusive_gpu_indices.extend(gpu_ids.iter().copied());
+                continue;
+            }
             match rt.gpu_sharing_mode {
                 GpuSharingMode::Shared => {
                     for &gpu in gpu_ids {
@@ -244,7 +265,7 @@ impl SchedulerRuntime {
                         error = %error,
                         "Failed to inspect running GPU processes; keeping scheduler conservative"
                     );
-                    slot.available = occupied_by_shared;
+                    slot.available = occupied_by_shared && !shared;
                     slot.reason = if occupied_by_exclusive || occupied_by_shared {
                         None
                     } else {
@@ -295,7 +316,7 @@ impl SchedulerRuntime {
         self.publish_gpu_availability_changes(event_bus, changes, None);
         if self.retry_gpu_admission && !self.scheduler.get_available_gpu_slots().is_empty() {
             self.retry_gpu_admission = false;
-            event_bus.publish(SchedulerEvent::PeriodicHealthCheck);
+            event_bus.publish(SchedulerEvent::ScheduleRequested);
         }
     }
 

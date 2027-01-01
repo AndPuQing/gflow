@@ -41,8 +41,8 @@ gjob show <job_id>
 ## Behavior
 
 - The timer starts when a job enters `Running` (queue time is not counted).
-- Enforcement is periodic (jobs may run slightly past the exact limit).
-- On timeout, gflow sends an interrupt (Ctrl-C / SIGINT) and transitions the job to `Timeout` (`TO`).
+- The scheduler wakes at the earliest deadline to request a stop. Starting a job or changing a time limit resets the timer.
+- In shared queues, the scheduler asks the submitter’s `_runner` to stop the job and waits for confirmation that the process tree has exited before recording `Timeout` (`TO`). Process cleanup and runner disconnections can delay that update.
 
 ## Troubleshooting
 

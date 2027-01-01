@@ -166,6 +166,7 @@ pub fn save_state(
     scheduler: &Scheduler,
     state_dir: &Path,
     format: SerializationFormat,
+    durable: bool,
 ) -> Result<()> {
     let filename = format!("state.{}", format.extension());
     let path = state_dir.join(&filename);
@@ -181,8 +182,21 @@ pub fn save_state(
     let bytes = serialize(scheduler, format)?;
 
     // Write to temporary file
-    std::fs::write(&tmp_path, &bytes)
-        .context(format!("Failed to write to {}", tmp_path.display()))?;
+    use std::io::Write;
+    let mut options = std::fs::OpenOptions::new();
+    options.create(true).truncate(true).write(true);
+    #[cfg(unix)]
+    if durable {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(&tmp_path)?;
+    file.write_all(&bytes)
+        .with_context(|| format!("Failed to write to {}", tmp_path.display()))?;
+    if durable {
+        file.sync_all()?;
+    }
+    drop(file);
 
     // Atomic rename
     std::fs::rename(&tmp_path, &path).context(format!(
@@ -191,6 +205,9 @@ pub fn save_state(
         path.display()
     ))?;
 
+    if durable {
+        std::fs::File::open(state_dir)?.sync_all()?;
+    }
     tracing::debug!(
         "Saved state to {} ({} bytes, {} format)",
         path.display(),

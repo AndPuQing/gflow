@@ -58,6 +58,9 @@ impl JobOutput {
                     .into()
             }),
             reason: match job.state {
+                JobState::Running if job.alive == Some(false) => {
+                    job.reason.as_deref().map(ToString::to_string)
+                }
                 JobState::Queued | JobState::Hold | JobState::Cancelled => Some(
                     get_job_reason_display(job)
                         .trim_matches(|c| c == '(' || c == ')')

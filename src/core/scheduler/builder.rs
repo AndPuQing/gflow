@@ -104,6 +104,7 @@ impl SchedulerBuilder {
             ready_heap: std::collections::BinaryHeap::new(),
             group_running_count: HashMap::new(),
             quota_usage: crate::core::quota::QuotaUsageIndex::default(),
+            environments: HashMap::new(),
             fair_share_usage: HashMap::new(),
             fair_share_enabled: self.fair_share_enabled,
             fair_share_half_life_secs: self.fair_share_half_life_secs,

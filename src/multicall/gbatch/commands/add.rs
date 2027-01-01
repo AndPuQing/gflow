@@ -469,7 +469,7 @@ async fn build_job(
     builder = builder.task_id(task_id);
 
     // Get the username of the submitter
-    let username = gflow::platform::get_current_username();
+    let username = client.current_username();
     builder = builder.submitted_by(username);
 
     // Set custom run name if provided
@@ -531,11 +531,12 @@ async fn build_job(
     builder = builder.notifications(JobNotifications::default());
 
     if let Some(content) = stdin_content {
-        // Stdin mode - save content to a temporary script file
         let script_args = parse_script_content_for_args(content)?;
-        let temp_script = save_stdin_to_temp_file(content)?;
-
-        builder = builder.script(temp_script);
+        builder = if client.is_shared() {
+            builder.command(content.as_str())
+        } else {
+            builder.script(save_stdin_to_temp_file(content)?)
+        };
         builder = builder.gpus(args.gpus.or(script_args.gpus).unwrap_or(0));
         builder = builder.shared(args.shared || script_args.shared);
         builder = builder.off_hours(args.off_hours || script_args.off_hours);
@@ -671,7 +672,13 @@ async fn build_job(
     // Set auto-close tmux flag
     builder = builder.auto_close_tmux(args.auto_close);
 
-    let job = builder.build();
+    let mut job = builder.build();
+    if client.is_shared() && stdin_content.is_none() && job.command.is_some() {
+        job.shared = Some(Box::new(gflow::core::job::SharedJob {
+            argv: args.script_or_command.clone(),
+            ..Default::default()
+        }));
+    }
     validate_shared_requires_gpu_memory(&job)?;
     Ok(job)
 }
@@ -689,7 +696,7 @@ async fn build_job_with_params(
     builder = builder.task_id(None);
 
     // Get the username of the submitter
-    let username = gflow::platform::get_current_username();
+    let username = client.current_username();
     builder = builder.submitted_by(username);
 
     // Apply name template if provided, otherwise use custom name if provided
@@ -759,11 +766,12 @@ async fn build_job_with_params(
     builder = builder.notifications(JobNotifications::default());
 
     if let Some(content) = stdin_content {
-        // Stdin mode - save content to a temporary script file
         let script_args = parse_script_content_for_args(content)?;
-        let temp_script = save_stdin_to_temp_file(content)?;
-
-        builder = builder.script(temp_script);
+        builder = if client.is_shared() {
+            builder.command(content.as_str())
+        } else {
+            builder.script(save_stdin_to_temp_file(content)?)
+        };
         builder = builder.gpus(args.gpus.or(script_args.gpus).unwrap_or(0));
         builder = builder.shared(args.shared || script_args.shared);
         builder = builder.off_hours(args.off_hours || script_args.off_hours);
@@ -899,7 +907,13 @@ async fn build_job_with_params(
     // Set auto-close tmux flag
     builder = builder.auto_close_tmux(args.auto_close);
 
-    let job = builder.build();
+    let mut job = builder.build();
+    if client.is_shared() && stdin_content.is_none() && job.command.is_some() {
+        job.shared = Some(Box::new(gflow::core::job::SharedJob {
+            argv: args.script_or_command.clone(),
+            ..Default::default()
+        }));
+    }
     validate_shared_requires_gpu_memory(&job)?;
     Ok(job)
 }
@@ -1003,7 +1017,7 @@ async fn resolve_dependency(depends_on: Option<&str>, client: &Client) -> Result
 
             // Check if it's a shorthand expression
             if trimmed.starts_with('@') {
-                let username = gflow::platform::get_current_username();
+                let username = client.current_username();
                 let resolved_id = client
                     .resolve_dependency(&username, trimmed)
                     .await
@@ -1024,7 +1038,7 @@ async fn resolve_dependency(depends_on: Option<&str>, client: &Client) -> Result
 /// Examples: "123,456,@", "@,@~1,789"
 async fn parse_dependency_list(deps_str: &str, client: &Client) -> Result<Vec<u32>> {
     let mut resolved_deps = Vec::new();
-    let username = gflow::platform::get_current_username();
+    let username = client.current_username();
 
     for dep in deps_str.split(',') {
         let trimmed = dep.trim();

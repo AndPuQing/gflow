@@ -1,72 +1,16 @@
 use gflow::config::{Config, DaemonConfig};
 use gflow::core::job::{Job, JobBuilder, JobState, JobStateReason};
-use gflow::tmux::{get_all_session_names, is_session_exist};
+use gflow::tmux::is_session_exist;
 use reqwest::StatusCode;
 use serde_json::Value;
 use std::ffi::OsStr;
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
-use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tempfile::TempDir;
 
-const DAEMON_SESSION: &str = "gflow_server";
-
-fn daemon_lock() -> &'static Mutex<()> {
-    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-    LOCK.get_or_init(|| Mutex::new(()))
-}
-
-fn unique_tmux_session_name(prefix: &str) -> String {
-    format!(
-        "{prefix}-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_millis()
-    )
-}
-
-fn tmux_usable() -> bool {
-    let session_name = unique_tmux_session_name("gflow-e2e-probe");
-    let created = Command::new("tmux")
-        .args(["new-session", "-d", "-s", &session_name, "sleep", "5"])
-        .output();
-
-    match created {
-        Ok(output) if output.status.success() => {
-            let _ = Command::new("tmux")
-                .args(["kill-session", "-t", &session_name])
-                .output();
-            true
-        }
-        _ => false,
-    }
-}
-
-/// Retry short-lived tmux commands: killing the last probe/bootstrap session can
-/// make the server exit just as the next command tries to connect, which tmux
-/// reports as "server exited unexpectedly".
-fn run_tmux_with_retry(args: &[&str]) -> Output {
-    let mut last_output = None;
-    for attempt in 0..5 {
-        let output = Command::new("tmux").args(args).output().unwrap();
-        if output.status.success() {
-            return output;
-        }
-        last_output = Some(output);
-        if attempt < 4 {
-            std::thread::sleep(Duration::from_millis(200 * (attempt as u64 + 1)));
-        }
-    }
-    last_output.expect("tmux command produced no output")
-}
-
-fn stale_gflowd_session_present() -> bool {
-    is_session_exist(DAEMON_SESSION)
-}
+mod support;
 
 fn pick_unused_port() -> u16 {
     TcpListener::bind("127.0.0.1:0")
@@ -77,7 +21,8 @@ fn pick_unused_port() -> u16 {
 }
 
 fn process_running(pid: u32) -> bool {
-    std::fs::metadata(format!("/proc/{pid}")).is_ok()
+    // Probe the test daemon without relying on Linux procfs on macOS.
+    unsafe { libc::kill(pid as libc::pid_t, 0) == 0 }
 }
 
 fn gflow_bin() -> &'static str {
@@ -141,7 +86,6 @@ impl CommandResult {
 }
 
 struct TestSandbox {
-    _guard: std::sync::MutexGuard<'static, ()>,
     _tempdir: TempDir,
     root: PathBuf,
     config_home: PathBuf,
@@ -149,13 +93,9 @@ struct TestSandbox {
     runtime_dir: PathBuf,
     work_dir: PathBuf,
     port: u16,
-    tmux_env_keys: Vec<&'static str>,
-    bootstrap_session: String,
     daemon_started: bool,
     /// Host the daemon as a direct child process instead of `gflowd up` tmux.
     direct_daemon: bool,
-    /// Whether the tmux global environment was seeded for the job executor.
-    tmux_seeded: bool,
     daemon_child: Option<std::process::Child>,
     /// Path of the daemon config when it lives outside the default location
     /// (drives `gflowd up -c <path>`); `None` for the default-location setup.
@@ -176,9 +116,7 @@ struct SandboxOpts {
 }
 
 impl TestSandbox {
-    /// Default sandbox: tmux-hosted daemon, explicit process executor (opt-in;
-    /// avoids creating tmux job sessions so the suite stays clean on shared
-    /// tmux servers; the tmux backend is covered by dedicated tests).
+    /// Host the daemon in the test's own tmux server.
     fn new() -> Option<Self> {
         Self::with_opts(SandboxOpts {
             tmux_hosted: true,
@@ -207,20 +145,8 @@ impl TestSandbox {
     }
 
     fn with_opts(opts: SandboxOpts) -> Option<Self> {
-        let guard = daemon_lock()
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-
-        if (opts.tmux_hosted || opts.executor == "tmux") && !tmux_usable() {
-            eprintln!("Skipping daemon E2E test: tmux not usable");
-            return None;
-        }
-
-        if opts.tmux_hosted && stale_gflowd_session_present() {
-            eprintln!(
-                "Skipping daemon E2E test: tmux session '{}' already exists",
-                DAEMON_SESSION
-            );
+        // Isolate the test's in-process clients as well as every CLI child.
+        if !support::enter() {
             return None;
         }
 
@@ -236,6 +162,17 @@ impl TestSandbox {
         std::fs::create_dir_all(&work_dir).unwrap();
         std::fs::create_dir_all(config_home.join("gflow")).unwrap();
         std::fs::create_dir_all(data_home.join("gflow")).unwrap();
+
+        // NVML ignores CUDA_VISIBLE_DEVICES. Give the real daemon a CPU-only
+        // library, even on a development machine with active GPU jobs.
+        #[cfg(target_os = "linux")]
+        assert!(Command::new("cc")
+            .args(["-shared", "-fPIC", "-o"])
+            .arg(root.join("libnvidia-ml.so.1"))
+            .arg(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/shared/nvml.c"))
+            .status()
+            .expect("failed to compile test NVML library")
+            .success());
 
         let port = pick_unused_port();
         let daemon_config = format!(
@@ -262,8 +199,7 @@ impl TestSandbox {
             None
         };
 
-        let mut sandbox = Self {
-            _guard: guard,
+        let sandbox = Self {
             _tempdir: tempdir,
             root,
             config_home,
@@ -271,28 +207,16 @@ impl TestSandbox {
             runtime_dir,
             work_dir,
             port,
-            tmux_env_keys: vec![
-                "HOME",
-                "PATH",
-                "XDG_CONFIG_HOME",
-                "XDG_DATA_HOME",
-                "XDG_RUNTIME_DIR",
-                "GFLOW_DISABLE_DEV_AUTO",
-            ],
-            bootstrap_session: unique_tmux_session_name("gflow-e2e-bootstrap"),
             daemon_started: false,
             direct_daemon: !opts.tmux_hosted,
-            tmux_seeded: false,
             daemon_child: None,
             custom_config_path,
         };
 
-        // The tmux job executor needs the tmux server's global environment to
-        // point at the sandbox config dirs (job sessions inherit it). This is
-        // required for both hosting modes; the process executor needs nothing.
-        if opts.tmux_hosted || opts.executor == "tmux" {
-            sandbox.seed_tmux_environment();
-            sandbox.tmux_seeded = true;
+        if (opts.tmux_hosted || opts.executor == "tmux")
+            && !support::enter_with_tmux(&mut sandbox.command("tmux"))
+        {
+            return None;
         }
 
         Some(sandbox)
@@ -326,46 +250,17 @@ impl TestSandbox {
         self.data_dir().join("logs").join(format!("{job_id}.log"))
     }
 
-    fn env_value(&self, key: &str) -> Option<String> {
-        match key {
-            "HOME" => Some(self.root.display().to_string()),
-            "PATH" => Some(path_env()),
-            "XDG_CONFIG_HOME" => Some(self.config_home.display().to_string()),
-            "XDG_DATA_HOME" => Some(self.data_home.display().to_string()),
-            "XDG_RUNTIME_DIR" => Some(self.runtime_dir.display().to_string()),
-            "GFLOW_DISABLE_DEV_AUTO" => Some("1".to_string()),
-            _ => None,
-        }
-    }
-
-    fn seed_tmux_environment(&self) {
-        let bootstrap = run_tmux_with_retry(&[
-            "new-session",
-            "-d",
-            "-s",
-            self.bootstrap_session.as_str(),
-            "sleep",
-            "300",
-        ]);
-        assert!(
-            bootstrap.status.success(),
-            "failed to create tmux bootstrap session {}: {}",
-            self.bootstrap_session,
-            String::from_utf8_lossy(&bootstrap.stderr)
-        );
-
-        for key in &self.tmux_env_keys {
-            let Some(value) = self.env_value(key) else {
-                continue;
-            };
-            let output = run_tmux_with_retry(&["set-environment", "-g", key, value.as_str()]);
-            assert!(
-                output.status.success(),
-                "failed to seed tmux env {}: {}",
-                key,
-                String::from_utf8_lossy(&output.stderr)
-            );
-        }
+    fn command(&self, program: &str) -> Command {
+        let mut cmd = Command::new(program);
+        #[cfg(target_os = "linux")]
+        cmd.env("LD_LIBRARY_PATH", &self.root);
+        cmd.current_dir(&self.work_dir)
+            .env("HOME", &self.root)
+            .env("PATH", path_env())
+            .env("XDG_CONFIG_HOME", &self.config_home)
+            .env("XDG_DATA_HOME", &self.data_home)
+            .env("XDG_RUNTIME_DIR", &self.runtime_dir);
+        cmd
     }
 
     fn run_gflow<I, S>(&self, args: I) -> CommandResult
@@ -391,16 +286,7 @@ impl TestSandbox {
         I: IntoIterator<Item = S>,
         S: AsRef<OsStr>,
     {
-        let mut command = Command::new(bin);
-        command.current_dir(&self.work_dir);
-        command.env("HOME", &self.root);
-        command.env("PATH", path_env());
-        command.env("XDG_CONFIG_HOME", &self.config_home);
-        command.env("XDG_DATA_HOME", &self.data_home);
-        command.env("XDG_RUNTIME_DIR", &self.runtime_dir);
-        command.env("GFLOW_DISABLE_DEV_AUTO", "1");
-        command.args(args);
-        CommandResult::from_output(command.output().unwrap())
+        CommandResult::from_output(self.command(bin).args(args).output().unwrap())
     }
 
     fn start_daemon(&mut self) {
@@ -417,17 +303,9 @@ impl TestSandbox {
     }
 
     fn start_daemon_direct(&mut self) {
-        let mut command = Command::new(gflow_bin());
-        command
-            .current_dir(&self.work_dir)
-            .env("HOME", &self.root)
-            .env("PATH", path_env())
-            .env("XDG_CONFIG_HOME", &self.config_home)
-            .env("XDG_DATA_HOME", &self.data_home)
-            .env("XDG_RUNTIME_DIR", &self.runtime_dir)
-            .env("GFLOW_DISABLE_DEV_AUTO", "1")
-            .args(["__multicall", "gflowd", "-vvv"]);
-        let child = command
+        let child = self
+            .command(gflow_bin())
+            .args(["__multicall", "gflowd", "-vvv"])
             .spawn()
             .expect("failed to spawn gflowd daemon directly");
         self.daemon_child = Some(child);
@@ -469,33 +347,6 @@ impl TestSandbox {
 impl Drop for TestSandbox {
     fn drop(&mut self) {
         self.stop_daemon();
-
-        if !self.tmux_seeded {
-            return;
-        }
-
-        let sessions = get_all_session_names();
-        for session in sessions {
-            // Only kill sessions this sandbox may own: the bootstrap session,
-            // reload-created sessions, and (for tmux-hosted sandboxes only) the
-            // gflow_server daemon session it created via `gflowd up`. Never kill
-            // a pre-existing/foreign gflow_server session.
-            let is_own = session == self.bootstrap_session
-                || session.starts_with("gflow_server_new_")
-                || (!self.direct_daemon && session == DAEMON_SESSION);
-            if !is_own {
-                continue;
-            }
-            let _ = Command::new("tmux")
-                .args(["kill-session", "-t", &session])
-                .output();
-        }
-
-        for key in &self.tmux_env_keys {
-            let _ = Command::new("tmux")
-                .args(["set-environment", "-gu", key])
-                .output();
-        }
     }
 }
 
@@ -646,33 +497,17 @@ async fn daemon_lifecycle_reload_and_health_endpoint() {
     let new_pid = reloaded_health["pid"].as_u64().unwrap() as u32;
     assert_ne!(original_pid, new_pid);
 
-    let start = Instant::now();
-    while start.elapsed() < Duration::from_secs(15) {
-        if !process_running(original_pid) {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(200)).await;
-    }
-    if process_running(original_pid) {
-        eprintln!(
-            "old daemon pid {} is still running after reload; continuing because reload only guarantees the new daemon is serving traffic",
-            original_pid
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while process_running(original_pid) {
+        assert!(
+            Instant::now() < deadline,
+            "reload left PID {original_pid} running"
         );
+        tokio::time::sleep(Duration::from_millis(100)).await;
     }
 
     sandbox.stop_daemon();
-    if tokio::time::timeout(
-        Duration::from_secs(10),
-        wait_for_health_unreachable(&sandbox.base_url(), Duration::from_secs(10)),
-    )
-    .await
-    .is_err()
-    {
-        eprintln!(
-            "daemon endpoint {} remained reachable after down; continuing because reload can leave an old process alive temporarily",
-            sandbox.base_url()
-        );
-    }
+    wait_for_health_unreachable(&sandbox.base_url(), Duration::from_secs(10)).await;
 
     let status = sandbox.run_gflow(["gflowd", "status"]);
     status.assert_success("gflowd status after down");
@@ -1281,22 +1116,21 @@ async fn process_executor_runs_job_without_tmux() {
         Some(response.run_name.as_str())
     );
 
-    // A Running process-executor job must be reported as alive, and the daemon
-    // must advertise the process backend via /info (gqueue renders its liveness
-    // indicator from these).
-    assert_eq!(running_job.alive, Some(true), "running job should be alive");
-    let info = client.get_info().await.unwrap();
-    assert_eq!(info.executor, "process");
-
-    // The process executor must not create a tmux session for the job.
-    assert!(!is_session_exist(&response.run_name));
-
+    // The scheduler sets Running before spawning the process. Wait for
+    // the actual payload before probing process liveness.
     wait_for_log_contains(
         &sandbox.log_path(response.id),
         "process-started",
         Duration::from_secs(10),
     )
     .await;
+    let started = client.get_job(response.id).await.unwrap().unwrap();
+    assert_eq!(started.alive, Some(true), "running job should be alive");
+    let info = client.get_info().await.unwrap();
+    assert_eq!(info.executor, "process");
+
+    // The process executor must not create a tmux session for the job.
+    assert!(!is_session_exist(&response.run_name));
 
     let finished_job = wait_for_job_state(
         &client,
@@ -1538,11 +1372,14 @@ async fn process_executor_cancel_terminates_process_tree() {
         wait_for_runner_pid(&sandbox.data_dir(), response.id, Duration::from_secs(10)).await;
     // The runner is a session leader, so its pgid == its pid, and it has at
     // least the two sleepers as group members.
-    assert!(
-        processes_in_group(wrapper_pid).len() >= 3,
-        "expected bash + 2 sleepers in the process group, got {:?}",
-        processes_in_group(wrapper_pid)
-    );
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while processes_in_group(wrapper_pid).len() < 3 {
+        assert!(
+            Instant::now() < deadline,
+            "expected bash + 2 sleepers in the process group"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
 
     client.cancel_job(response.id).await.unwrap();
     wait_for_job_state(
@@ -1610,9 +1447,7 @@ async fn process_executor_detects_zombie_when_process_dies_without_reporting() {
 /// creates a job session; the process backend (opt-in) creates none.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn executor_type_config_selects_backend() {
-    // tmux backend: job gets a tmux session (daemon hosted directly, but the
-    // tmux server environment is seeded so job sessions resolve the sandbox
-    // config).
+    // tmux backend: job gets a session on the private test server.
     {
         let Some(mut sandbox) = TestSandbox::new_direct("tmux") else {
             return;

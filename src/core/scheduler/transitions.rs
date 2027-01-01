@@ -568,9 +568,11 @@ impl Scheduler {
 
             match next {
                 JobState::Running => rt.started_at = Some(std::time::SystemTime::now()),
-                JobState::Finished | JobState::Failed | JobState::Cancelled | JobState::Timeout => {
-                    rt.finished_at = Some(std::time::SystemTime::now())
-                }
+                JobState::Finished
+                | JobState::Failed
+                | JobState::Cancelled
+                | JobState::Timeout
+                | JobState::Unknown => rt.finished_at = Some(std::time::SystemTime::now()),
                 _ => {}
             }
 
@@ -585,7 +587,11 @@ impl Scheduler {
 
             match next {
                 JobState::Queued => self.refresh_job_readiness(job_id),
-                JobState::Finished | JobState::Failed | JobState::Cancelled | JobState::Timeout => {
+                JobState::Finished
+                | JobState::Failed
+                | JobState::Cancelled
+                | JobState::Timeout
+                | JobState::Unknown => {
                     self.credit_fair_share_usage(job_id);
                     if propagate_terminal_state {
                         self.propagate_terminal_state_to_dependents(job_id, next);
@@ -712,6 +718,11 @@ impl Scheduler {
             });
         entry.usage = entry.decayed_to(now, half_life) + gpu_seconds;
         entry.last_update = now;
+    }
+
+    pub(crate) fn mark_unknown(&mut self, job_id: u32) -> bool {
+        self.transition_job_state(job_id, JobState::Unknown, None)
+            .is_some()
     }
 
     pub fn finish_job(&mut self, job_id: u32) -> Option<(bool, Option<String>)> {

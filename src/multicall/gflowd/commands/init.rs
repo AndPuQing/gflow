@@ -496,6 +496,9 @@ mod tests {
 
     #[test]
     fn render_config_is_loadable() {
+        if !crate::test_support::enter() {
+            return;
+        }
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("gflow.toml");
 

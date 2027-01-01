@@ -92,7 +92,31 @@ fn print_job_details(job: &Job) {
     // Working directory and run name
     println!("\nExecution:");
     print_field!("WorkingDir", "{}", job.run_dir.display());
-    print_optional_field!("TmuxSession", job.run_name);
+    if let Some(shared) = &job.shared {
+        print_field!("OwnerUID", "{}", shared.owner_uid);
+        print_field!("Log", "{}", shared.log_path.display());
+        if let Some(attempt) = &shared.attempt {
+            print_field!("Attempt", "{}", attempt.number);
+            if job.state == gflow::core::job::JobState::Running {
+                if job.alive == Some(false) {
+                    print_field!("Phase", "Detached (lease retained)");
+                } else {
+                    print_field!("Phase", "{:?}", attempt.phase);
+                }
+            }
+            if shared.tmux {
+                print_field!("TmuxSession", "main");
+                #[cfg(target_os = "linux")]
+                print_field!(
+                    "TmuxSocket",
+                    "{}",
+                    crate::multicall::shared::socket(shared.token, job.id)
+                );
+            }
+        }
+    } else {
+        print_optional_field!("TmuxSession", job.run_name);
+    }
     if !job.notifications.is_empty() {
         print_field!(
             "NotifyEmail",
@@ -194,6 +218,7 @@ fn format_job_reason(reason: &JobStateReason) -> Cow<'_, str> {
         JobStateReason::DependencyFailed(job_id) => {
             format!("Dependency job {job_id} failed").into()
         }
+        JobStateReason::RunnerDetached => "Local runner disconnected".into(),
         JobStateReason::SystemError(message) => format!("System error ({message})").into(),
     }
 }

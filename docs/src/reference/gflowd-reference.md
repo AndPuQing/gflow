@@ -72,24 +72,22 @@ Options:
 
 ### `gflowd start`
 
-Start the daemon. The hosting layer is chosen automatically: the systemd user
+In personal mode the daemon automatically uses the systemd user
 service if installed, otherwise tmux, otherwise a direct detached process.
 
 ```bash
-gflowd start [--gpus <indices>] [--gpu-allocation-strategy <strategy>] [--gpu-poll-interval-secs <seconds>]
+gflowd start [--share] [--gpus <indices>] [--gpu-allocation-strategy <strategy>] [--gpu-poll-interval-secs <seconds>]
 ```
 
 `up` is an alias of `start` and is shown as such in `gflowd --help` (`start [aliases: up]`).
 
 ### `gflowd reload`
 
-Reload the daemon with zero downtime.
+Reload the personal daemon without downtime. Shared mode restarts the coordinator and local runners reconnect automatically.
 
 ```bash
 gflowd reload [--gpus <indices>] [--gpu-allocation-strategy <strategy>] [--gpu-poll-interval-secs <seconds>]
 ```
-
-Use this when you want to refresh the running daemon without stopping it first.
 
 ### `gflowd restart`
 
@@ -110,6 +108,8 @@ GPU availability) fetched from the running daemon.
 ```bash
 gflowd status
 ```
+
+In shared mode, `gflowd status` queries the owner’s daemon over a local Unix socket.
 
 Example when hosted as a systemd user service:
 
@@ -133,19 +133,28 @@ gflowd stop
 
 `down` is an alias of `stop` and is shown as such in `gflowd --help` (`stop [aliases: down]`).
 
+### `gflowd up --share`, `gflowd join <owner>`, `gflowd leave`
+
+Start a [shared queue](../user-guide/multi-user) as a regular Linux user. Each member installs the CLI and joins using the owner's username. Choose an owner you trust with your submission environment and permission to supply commands that run as you. The owner or an admin approves access.
+
+```bash
+gflowd up --share    # Bob
+gflowd join bob      # Alice
+gctl approve alice   # Bob
+```
+
+The CLI remembers your choice per machine. The owner can use `gflowd up` to resume scheduling. Members can run `gflowd leave` to return to personal mode while keeping existing jobs and membership. The owner must run `gflowd down` first.
+
 ### `gflowd service`
 
-Manage the optional systemd user service, which provides auto-start on login
-and automatic crash recovery.
+Manage your personal systemd service.
 
 ```bash
 gflowd service install [--gpus <indices>] [--gpu-allocation-strategy <strategy>] [--gpu-poll-interval-secs <seconds>]
 gflowd service uninstall
 ```
 
-`install` writes `~/.config/systemd/user/gflowd.service`, reloads systemd, and
-runs `enable --now`. It requires a systemd user manager; on systems without
-one it prints a clear message and falls back to tmux/direct hosting.
+`install` writes `~/.config/systemd/user/gflowd.service`, reloads systemd and runs `enable --now`. It requires a systemd user manager. On systems without one, run `gflowd start` to use tmux or a direct process.
 
 ### `gflowd completion <shell>`
 

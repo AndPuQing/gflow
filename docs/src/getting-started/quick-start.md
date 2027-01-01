@@ -2,6 +2,8 @@
 
 Run through the smallest gflow workflow with the commands below.
 
+To use a trusted [shared queue](../user-guide/multi-user), run `gflowd join <owner>`. After approval you can use `gqueue` and `gbatch` directly and skip personal daemon setup below.
+
 ::: tip Before You Start
 Make sure `tmux` is installed. If not, finish [Installation](./installation) first.
 :::

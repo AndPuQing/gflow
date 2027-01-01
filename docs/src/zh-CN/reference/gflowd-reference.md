@@ -72,24 +72,22 @@ gflowd init [--yes] [--force] [--advanced] [--gpus <indices>] [--host <host>] [-
 
 ### `gflowd start`
 
-启动守护进程。托管方式自动选择：已安装 systemd user service 则走 systemd，
+个人模式下启动守护进程时，已安装 systemd user service 则走 systemd，
 否则用 tmux，否则直接以独立进程方式启动。
 
 ```bash
-gflowd start [--gpus <indices>] [--gpu-allocation-strategy <strategy>] [--gpu-poll-interval-secs <seconds>]
+gflowd start [--share] [--gpus <indices>] [--gpu-allocation-strategy <strategy>] [--gpu-poll-interval-secs <seconds>]
 ```
 
 保留 `up` 作为 `start` 的别名。
 
 ### `gflowd reload`
 
-无停机重载守护进程。
+个人模式支持无停机重载。共享模式会重启调度器，各用户的 `_runner` 会自动重连。
 
 ```bash
 gflowd reload [--gpus <indices>] [--gpu-allocation-strategy <strategy>] [--gpu-poll-interval-secs <seconds>]
 ```
-
-适合在不中断服务的情况下刷新正在运行的守护进程。
 
 ### `gflowd restart`
 
@@ -110,6 +108,8 @@ gflowd restart [--gpus <indices>] [--gpu-allocation-strategy <strategy>] [--gpu-
 ```bash
 gflowd status
 ```
+
+共享模式下，`gflowd status` 通过本机 Unix socket 查询队列所有者的调度器。
 
 以 systemd user service 方式托管时的示例：
 
@@ -133,18 +133,28 @@ gflowd stop
 
 保留 `down` 作为 `stop` 的别名。
 
+### `gflowd up --share`, `gflowd join <owner>`, `gflowd leave`
+
+在 Linux 上，以普通账号启动[共享队列](../user-guide/multi-user)。其他用户分别安装 CLI 后，用所有者的账号名申请加入。请确保信任所有者，运行调度器的账号能读取提交环境，并向你的执行进程下发命令。所有者或管理员批准后即可提交作业。
+
+```bash
+gflowd up --share    # Bob
+gflowd join bob      # Alice
+gctl approve alice   # Bob
+```
+
+CLI 按主机记住选择。所有者之后可直接用 `gflowd up` 恢复共享调度。成员执行 `gflowd leave` 切回个人模式，保留已有作业和成员资格。所有者离开前需先运行 `gflowd down`。
+
 ### `gflowd service`
 
-管理可选的 systemd user service，提供开机自启与崩溃自动拉起。
+管理个人的 systemd 用户服务。
 
 ```bash
 gflowd service install [--gpus <indices>] [--gpu-allocation-strategy <strategy>] [--gpu-poll-interval-secs <seconds>]
 gflowd service uninstall
 ```
 
-`install` 会写入 `~/.config/systemd/user/gflowd.service`、重载 systemd 并执行
-`enable --now`。需要 systemd user manager；在没有 systemd 的系统上会给出明确
-提示并回退到 tmux/直接进程托管。
+`install` 会写入 `~/.config/systemd/user/gflowd.service`、重载 systemd 并执行 `enable --now`。它需要 systemd 用户管理器。没有用户管理器时，可用 `gflowd start` 通过 tmux 或直接进程启动。
 
 ### `gflowd completion <shell>`
 

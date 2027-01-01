@@ -118,6 +118,8 @@ impl FairShareUsage {
     }
 }
 
+pub(crate) type Environment = Vec<(std::ffi::OsString, std::ffi::OsString)>;
+
 /// Core scheduler with dependency injection for execution strategy
 #[derive(Serialize)]
 #[serde(default)]
@@ -130,6 +132,8 @@ pub struct Scheduler {
     pub(crate) job_specs: Vec<JobSpec>,
     #[serde(default)]
     pub(crate) job_runtimes: Vec<JobRuntime>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub(crate) environments: HashMap<uuid::Uuid, Environment>,
 
     #[serde(skip)]
     pub(crate) executor: Option<Box<dyn Executor>>,

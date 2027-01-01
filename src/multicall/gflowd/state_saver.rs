@@ -43,9 +43,7 @@ impl StateSaverHandle {
 
     /// Notify the state saver that state has been modified
     ///
-    /// This is a fire-and-forget operation. If the channel is closed or full,
-    /// the error is silently ignored since state will be saved eventually
-    /// through the periodic interval or on shutdown.
+    /// A closed channel means the saver has already stopped.
     pub fn mark_dirty(&self) {
         let _ = self.tx.send(StateSaverMessage::SaveRequest);
     }
@@ -84,13 +82,13 @@ impl StateSaverHandle {
 /// Background task that handles state persistence
 ///
 /// This task runs in a loop, waiting for either:
-/// - A periodic interval to tick (save if state is dirty)
+/// - A batch deadline after the first write
 /// - A message from the scheduler (SaveRequest or Shutdown)
 ///
 /// # Arguments
 /// * `shared_state` - The shared scheduler state to persist
 /// * `rx` - Channel receiver for state saver messages
-/// * `save_interval` - How often to save state (if dirty)
+/// * `save_interval` - Maximum time to batch writes after a change
 pub async fn run(
     shared_state: SharedState,
     mut rx: mpsc::UnboundedReceiver<StateSaverMessage>,
@@ -101,32 +99,20 @@ pub async fn run(
         save_interval.as_secs()
     );
 
-    let mut interval = tokio::time::interval(save_interval);
-    // Skip missed ticks to avoid catching up on past intervals
-    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-
-    // Flag to track if we need to save on next interval tick
-    let mut pending_save = false;
-
+    let mut deadline = None;
     loop {
         tokio::select! {
-            // Periodic tick - save if we have pending changes
-            _ = interval.tick() => {
-                if pending_save {
-                    tracing::debug!("Periodic save triggered (dirty flag was set)");
-                    perform_save(&shared_state).await;
-                    pending_save = false;
-                }
+            _ = tokio::time::sleep_until(deadline.unwrap_or_else(tokio::time::Instant::now)), if deadline.is_some() => {
+                perform_save(&shared_state).await;
+                deadline = None;
             }
 
             // Message from scheduler or shutdown coordinator
             msg = rx.recv() => {
                 match msg {
                     Some(StateSaverMessage::SaveRequest) => {
-                        // Mark that we need to save on next interval tick
-                        // This batches multiple save requests within the interval
-                        pending_save = true;
-                        tracing::trace!("Save request received, will save on next interval");
+                        deadline.get_or_insert_with(|| tokio::time::Instant::now() + save_interval);
+                        tracing::trace!("Save request queued");
                     }
                     Some(StateSaverMessage::Shutdown) => {
                         // Shutdown requested - save immediately regardless of dirty state
@@ -138,7 +124,7 @@ pub async fn run(
                     None => {
                         // Channel closed unexpectedly - save if pending and exit
                         tracing::warn!("State saver channel closed unexpectedly");
-                        if pending_save {
+                        if deadline.is_some() {
                             tracing::info!("Performing final save before exit");
                             perform_save(&shared_state).await;
                         }

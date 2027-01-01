@@ -36,6 +36,9 @@ pub struct GFlowd {
     #[arg(long, hide = true)]
     pub direct_internal: bool,
 
+    #[arg(long, hide = true, requires = "direct_internal")]
+    pub share_internal: bool,
+
     #[command(flatten)]
     pub verbosity: Verbosity,
 }
@@ -102,13 +105,26 @@ pub enum Commands {
     },
     /// Start the daemon (systemd user service if available, else tmux, else direct process)
     #[command(visible_alias = "up")]
-    Start(DaemonOverrideArgs),
+    Start {
+        /// Coordinate a shared local queue without root (Linux)
+        #[cfg_attr(target_os = "linux", arg(long))]
+        #[cfg_attr(not(target_os = "linux"), arg(skip))]
+        share: bool,
+        #[command(flatten)]
+        overrides: DaemonOverrideArgs,
+    },
+    /// Join a trusted local user's queue. The owner can supply commands that run as you.
+    #[cfg(target_os = "linux")]
+    Join { owner: String },
+    /// Switch back to personal mode without cancelling shared jobs
+    #[cfg(target_os = "linux")]
+    Leave,
     /// Stop the daemon
     #[command(visible_alias = "down")]
     Stop,
     /// Restart the daemon
     Restart(DaemonOverrideArgs),
-    /// Reload the daemon with zero downtime
+    /// Reload the daemon (briefly reconnects shared clients)
     Reload(DaemonOverrideArgs),
     /// Show the daemon status and how it is hosted
     Status,

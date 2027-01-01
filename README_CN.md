@@ -53,6 +53,10 @@ pip install --index-url https://test.pypi.org/simple/ runqd
 
 ## 快速开始
 
+在[多人共用的 Linux 工作站](docs/src/zh-CN/user-guide/multi-user.md)上，每人分别安装，选择一位你信任的队列所有者。所有者可以向你的执行进程下发命令。Bob 运行 `gflowd up --share`，Alice 运行 `gflowd join bob`，Bob 执行 `gctl approve alice`。两人就可以共用队列，作业各自在提交者账号下运行。
+
+个人调度器可以按下面的步骤启动。
+
 ```bash
 gflowd init
 gflowd up

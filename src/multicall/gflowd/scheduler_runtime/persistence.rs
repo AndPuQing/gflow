@@ -1,6 +1,57 @@
 use super::*;
 
 impl SchedulerRuntime {
+    /// A shared mutation must be durable before responding to the client.
+    pub(in crate::multicall::gflowd) fn persist_shared_changes(&mut self) -> Result<()> {
+        anyhow::ensure!(
+            self.state_writable && !self.journal_applied,
+            "Cannot safely dispatch during journal recovery"
+        );
+        if !self.dirty {
+            return Ok(());
+        }
+        // Environment snapshots can contain sensitive data. A retry inherits
+        // its batch ID, so keep a snapshot only while a job still needs it.
+        let (live, owners): (HashSet<_>, HashSet<_>) = self
+            .job_specs()
+            .iter()
+            .zip(self.job_runtimes())
+            .filter(|(_, rt)| !rt.state.is_final())
+            .filter_map(|(spec, _)| {
+                spec.shared
+                    .as_ref()
+                    .map(|s| (s.environment_id, s.owner_uid))
+            })
+            .unzip();
+        self.scheduler
+            .environments
+            .retain(|key, _| live.contains(key));
+        let dir = self
+            .scheduler
+            .state_path()
+            .parent()
+            .context("Missing state directory")?;
+        let saved = serialization::save_state(
+            &self.scheduler,
+            dir,
+            serialization::SerializationFormat::MessagePack,
+            true,
+        );
+        #[cfg(target_os = "linux")]
+        if saved.is_err() {
+            // Reconnect for a fresh, durable snapshot. Otherwise a missed
+            // grant or stop could stay unsent after storage recovers.
+            self.runners.clear();
+        }
+        saved?;
+        self.dirty = false;
+        #[cfg(target_os = "linux")]
+        self.notify_idle_runners(&owners);
+        #[cfg(not(target_os = "linux"))]
+        let _ = owners;
+        Ok(())
+    }
+
     /// Save scheduler state to disk asynchronously
     pub async fn save_state(&mut self) {
         if !self.state_writable {
@@ -18,6 +69,7 @@ impl SchedulerRuntime {
             &self.scheduler,
             state_dir,
             serialization::SerializationFormat::MessagePack,
+            false,
         ) {
             Ok(_) => {
                 if self.journal_applied {
@@ -49,6 +101,7 @@ impl SchedulerRuntime {
             return;
         }
         self.dirty = true;
+        self.deadlines_changed.notify_one();
         if let Some(ref saver) = self.state_saver {
             saver.mark_dirty();
         }
@@ -57,6 +110,12 @@ impl SchedulerRuntime {
     /// Save state only if dirty flag is set, then clear flag
     pub async fn save_state_if_dirty(&mut self) {
         if self.dirty {
+            if self.is_shared() {
+                if let Err(error) = self.persist_shared_changes() {
+                    tracing::error!(%error, "Shared state save failed");
+                }
+                return;
+            }
             self.save_state().await;
             if self.state_writable || self.journal_writable {
                 self.dirty = false;
@@ -215,7 +274,7 @@ impl SchedulerRuntime {
     }
 
     fn reinitialize_runtime_resources(&mut self) {
-        match Nvml::init() {
+        match Self::init_nvml() {
             Ok(nvml) => {
                 self.scheduler.update_gpu_slots(Self::get_gpus(&nvml));
                 self.nvml = Some(nvml);

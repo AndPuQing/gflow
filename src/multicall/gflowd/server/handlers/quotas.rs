@@ -1,4 +1,5 @@
 use super::super::state::{reject_if_read_only, ServerState};
+use crate::multicall::gflowd::events::SchedulerEvent;
 use axum::{
     extract::{Query, State},
     http::StatusCode,
@@ -81,6 +82,9 @@ pub(in crate::multicall::gflowd::server) async fn set_quota(
         state.quota_overrides()
     };
 
+    server_state
+        .event_bus
+        .publish(SchedulerEvent::ScheduleRequested);
     tracing::info!(
         scope = ?request.scope,
         name = ?request.name,
@@ -140,6 +144,9 @@ pub(in crate::multicall::gflowd::server) async fn delete_quota(
             .into_response();
     }
 
+    server_state
+        .event_bus
+        .publish(SchedulerEvent::ScheduleRequested);
     (
         StatusCode::OK,
         Json(serde_json::json!({

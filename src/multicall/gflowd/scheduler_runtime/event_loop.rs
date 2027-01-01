@@ -15,7 +15,11 @@ pub async fn run_event_driven(
     // started, so resources from recovered Running jobs remain accounted for.
     let recovery_outcomes = {
         let mut state_guard = shared_state.write().await;
-        state_guard.recover_running_jobs().await
+        if state_guard.is_shared() {
+            Vec::new()
+        } else {
+            state_guard.recover_running_jobs().await
+        }
     };
 
     // Spawn all event handlers and monitors
@@ -38,7 +42,7 @@ pub async fn run_event_driven(
             )
             .instrument(tracing::info_span!("gpu_monitor_task")),
         ),
-        // Zombie monitor - checks tmux every 30s
+        // Personal executors need a fallback liveness check.
         tokio::spawn(
             super::monitors::zombie_monitor_task(Arc::clone(&shared_state), Arc::clone(&event_bus))
                 .instrument(tracing::info_span!("zombie_monitor_task")),
@@ -62,22 +66,13 @@ pub async fn run_event_driven(
             )
             .instrument(tracing::info_span!("begin_time_monitor_task")),
         ),
-        // Timeout monitor - checks time limits every 10s
+        // Sleep until the earliest running job deadline.
         tokio::spawn(
             super::monitors::timeout_monitor_task(
                 Arc::clone(&shared_state),
                 Arc::clone(&event_bus),
             )
             .instrument(tracing::info_span!("timeout_monitor_task")),
-        ),
-        // Timeout handler - reacts to timeout events
-        tokio::spawn(
-            super::monitors::timeout_handler_task(
-                event_bus.subscribe(),
-                Arc::clone(&shared_state),
-                Arc::clone(&event_bus),
-            )
-            .instrument(tracing::info_span!("timeout_handler_task")),
         ),
         // Reservation monitor - uses precise timers for status transitions
         tokio::spawn(
@@ -141,7 +136,9 @@ async fn scheduler_trigger_handler_with_debounce(
     state: SharedState,
     event_bus: Arc<EventBus>,
 ) {
-    let mut debounce = tokio::time::interval(Duration::from_millis(100));
+    // Run the first event immediately and coalesce bursts. No timer is
+    // armed while there is no pending work.
+    let mut next_pass = tokio::time::Instant::now();
     let mut pending_schedule = false;
     let mut refresh_released_gpus = false;
 
@@ -163,7 +160,7 @@ async fn scheduler_trigger_handler_with_debounce(
                             | SchedulerEvent::GpuAvailabilityChanged { .. }
                             | SchedulerEvent::ManualGpuOverrideChanged { .. }
                             | SchedulerEvent::MemoryAvailabilityChanged { .. }
-                            | SchedulerEvent::PeriodicHealthCheck
+                            | SchedulerEvent::ScheduleRequested
                             | SchedulerEvent::ReservationCancelled { .. } => {
                                 pending_schedule = true;
                             }
@@ -181,12 +178,11 @@ async fn scheduler_trigger_handler_with_debounce(
                     }
                 }
             }
-            _ = debounce.tick() => {
-                if pending_schedule {
-                    trigger_scheduling(&state, &event_bus, refresh_released_gpus).await;
-                    pending_schedule = false;
-                    refresh_released_gpus = false;
-                }
+            _ = tokio::time::sleep_until(next_pass), if pending_schedule => {
+                next_pass = tokio::time::Instant::now() + Duration::from_millis(100);
+                trigger_scheduling(&state, &event_bus, refresh_released_gpus).await;
+                pending_schedule = false;
+                refresh_released_gpus = false;
             }
         }
     }
@@ -225,6 +221,11 @@ pub(super) async fn trigger_scheduling(
     event_bus: &Arc<EventBus>,
     refresh_released_gpus: bool,
 ) {
+    #[cfg(target_os = "linux")]
+    if state.read().await.is_shared() {
+        super::shared::dispatch(state, event_bus).await;
+        return;
+    }
     let scheduling_span = tracing::info_span!("trigger_scheduling");
     let _entered = scheduling_span.enter();
     #[cfg(feature = "metrics")]
@@ -565,7 +566,7 @@ mod tests {
         state.write().await.poll_gpu_availability(&events);
         assert!(matches!(
             monitor_events.try_recv().unwrap().event,
-            SchedulerEvent::PeriodicHealthCheck
+            SchedulerEvent::ScheduleRequested
         ));
         let started = tokio::time::timeout(Duration::from_secs(3), started_rx.recv()).await;
         scheduler.abort();

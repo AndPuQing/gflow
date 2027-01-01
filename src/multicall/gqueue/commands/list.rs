@@ -57,7 +57,7 @@ pub async fn handle_list(client: &Client, options: ListOptions) -> Result<()> {
 }
 
 async fn display_once(client: &Client, options: &ListOptions) -> Result<()> {
-    let current_user = gflow::platform::get_current_username();
+    let current_user = client.current_username();
     let user_filter = match options.user.as_deref().map(str::trim) {
         None => Some(current_user.clone()),
         Some("") => Some(current_user.clone()),
@@ -157,7 +157,11 @@ async fn display_once(client: &Client, options: &ListOptions) -> Result<()> {
         }
     }
 
-    let tmux_sessions = get_all_session_names();
+    let tmux_sessions = if client.is_shared() {
+        Default::default()
+    } else {
+        get_all_session_names()
+    };
 
     // The liveness indicator is executor-dependent: the legacy tmux executor
     // shows a session-alive circle, the process executor shows real process
@@ -167,7 +171,15 @@ async fn display_once(client: &Client, options: &ListOptions) -> Result<()> {
         _ => ExecutorDisplay::ProcessLiveness,
     };
 
-    if options.tmux {
+    if options.tmux && client.is_shared() {
+        jobs_vec.retain(|job| {
+            job.state == JobState::Running
+                && job
+                    .shared
+                    .as_ref()
+                    .is_some_and(|shared| shared.tmux && shared.attempt.is_some())
+        });
+    } else if options.tmux {
         if executor_display == ExecutorDisplay::ProcessLiveness {
             eprintln!(
                 "Warning: --tmux only filters jobs with live tmux sessions; the current executor is 'process'. Use `[executor] type = \"tmux\"` in gflow.toml to enable tmux jobs."
@@ -311,6 +323,7 @@ mod tests {
             alive: None,
             scheduled_at: None,
             off_hours: false,
+            shared: None,
         }
     }
 
@@ -363,6 +376,7 @@ mod tests {
             alive: None,
             scheduled_at: None,
             off_hours: false,
+            shared: None,
         }
     }
 
@@ -404,6 +418,7 @@ mod tests {
             alive: None,
             scheduled_at: None,
             off_hours: false,
+            shared: None,
         }
     }
 

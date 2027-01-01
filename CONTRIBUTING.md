@@ -36,11 +36,29 @@ cargo build
 
 ### Running the tests
 
-You can run the tests with:
+Run the Rust suite with `just test` or the following command.
 
 ```sh
 cargo test --workspace
 ```
+
+You can leave your own daemon and tmux sessions running. Tests that launch
+processes or load user configuration use temporary home and XDG directories.
+The tmux tests start private servers and skip when tmux is unavailable.
+Linux daemon tests use `cc` to build a simulated NVML library. No GPU is needed.
+
+On Linux, `tests/check-isolation.sh` runs the full suite as CI does. It creates a
+temporary account environment with existing sessions, settings and a job log,
+then checks that the suite left them intact.
+
+Run the three-user queue test on Linux with `just test-shared` or
+`tests/shared/run.sh`. It needs Docker, Rust, `cc` and `uv`. The script uses
+`uvx` if maturin is missing. The first build may download dependencies.
+The wheel uses the `shared-test` Cargo profile, keeping its binaries separate
+from `target/debug`. Three users each run `uv tool install` in a disposable,
+offline container with a simulated GPU. Only staged test artifacts are
+mounted, read-only. The accounts and their files live inside the container.
+Standard Cargo, uv and Docker build caches can remain after tests finish.
 
 ### Submitting a pull request
 

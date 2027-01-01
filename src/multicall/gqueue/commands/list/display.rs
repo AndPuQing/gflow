@@ -207,6 +207,7 @@ pub(super) fn display_grouped_jobs(
         JobState::Failed,
         JobState::Cancelled,
         JobState::Timeout,
+        JobState::Unknown,
     ];
 
     let mut first = true;
@@ -234,6 +235,7 @@ fn colorize_state(state: &JobState) -> String {
         JobState::Hold => short.bold().to_string(),
         JobState::Failed => short.red().bold().to_string(),
         JobState::Timeout => short.underline().to_string(),
+        JobState::Unknown => short.to_string(),
         JobState::Cancelled => short.strikethrough().to_string(),
     }
 }
@@ -291,6 +293,9 @@ pub(super) fn format_job_cell(
             // For running jobs, show GPU IDs
             // For queued/held/cancelled jobs, show pending reason
             match job.state {
+                JobState::Running if job.alive == Some(false) && job.reason.is_some() => {
+                    get_job_reason_display(job)
+                }
                 JobState::Running => format_gpu_ids(job.gpu_ids.as_ref()),
                 JobState::Queued | JobState::Hold | JobState::Cancelled => {
                     get_job_reason_display(job)

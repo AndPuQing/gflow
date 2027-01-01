@@ -9,6 +9,41 @@ use std::path::PathBuf;
 use std::time::{Duration, SystemTime};
 use uuid::Uuid;
 
+/// Shared jobs keep the submitted argv intact. The scheduler stores each
+/// batch environment separately so job views never include the snapshot.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct SharedJob {
+    pub owner_uid: u32,
+    pub token: Uuid,
+    pub attempt: Option<Attempt>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub argv: Vec<String>,
+    pub environment_id: Uuid,
+    pub tmux: bool,
+    pub umask: u32,
+    #[serde(skip)]
+    pub log_path: PathBuf,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Attempt {
+    pub number: u32,
+    pub gpu_uuids: Vec<String>,
+    pub phase: AttemptPhase,
+    /// A stop can overtake a grant before the runner has created a marker.
+    #[serde(default)]
+    pub acknowledged: bool,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub enum AttemptPhase {
+    Launching,
+    Running,
+    Canceling,
+    TimingOut,
+}
+
 /// JobSpec contains immutable submission-time configuration (cold data).
 /// This data is rarely accessed during scheduling, only at execution time.
 #[derive(Debug, Deserialize, Serialize, Clone, PartialEq, Eq)]
@@ -59,6 +94,8 @@ pub struct JobSpec {
     /// Use only the daemon's off-hours window, after regular jobs.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub off_hours: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shared: Option<Box<SharedJob>>,
 }
 
 impl Default for JobSpec {
@@ -85,6 +122,7 @@ impl Default for JobSpec {
             auto_cancel_on_dependency_failure: true,
             scheduled_at: None,
             off_hours: false,
+            shared: None,
         }
     }
 }
@@ -265,6 +303,8 @@ pub struct Job {
     pub scheduled_at: Option<SystemTime>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub off_hours: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shared: Option<Box<SharedJob>>,
 }
 
 #[derive(Default)]
@@ -549,6 +589,7 @@ impl JobBuilder {
             alive: None,
             scheduled_at: self.scheduled_at,
             off_hours: self.off_hours,
+            shared: None,
         }
     }
 }
@@ -592,6 +633,7 @@ impl Default for Job {
             alive: None,
             scheduled_at: None,
             off_hours: false,
+            shared: None,
         }
     }
 }
@@ -640,6 +682,7 @@ impl Job {
             alive: None,
             scheduled_at: spec.scheduled_at,
             off_hours: spec.off_hours,
+            shared: spec.shared,
         }
     }
 
@@ -667,6 +710,7 @@ impl Job {
             auto_cancel_on_dependency_failure: self.auto_cancel_on_dependency_failure,
             scheduled_at: self.scheduled_at,
             off_hours: self.off_hours,
+            shared: self.shared,
         };
 
         let runtime = JobRuntime {
@@ -720,9 +764,11 @@ impl Job {
     fn update_timestamps(&mut self, next: &JobState) {
         match next {
             JobState::Running => self.started_at = Some(SystemTime::now()),
-            JobState::Finished | JobState::Failed | JobState::Cancelled | JobState::Timeout => {
-                self.finished_at = Some(SystemTime::now())
-            }
+            JobState::Finished
+            | JobState::Failed
+            | JobState::Cancelled
+            | JobState::Timeout
+            | JobState::Unknown => self.finished_at = Some(SystemTime::now()),
             _ => {}
         }
     }

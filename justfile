@@ -4,6 +4,9 @@ clean:
 test:
     cargo test
 
+test-shared:
+    tests/shared/run.sh
+
 web:
     bun install --cwd web --frozen-lockfile
     bun run --cwd web lint

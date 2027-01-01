@@ -6,10 +6,14 @@ mod off_hours;
 mod persistence;
 mod retry;
 mod serialization;
+#[cfg(target_os = "linux")]
+mod shared;
 #[cfg(test)]
 mod tests;
 
 pub use event_loop::run_event_driven;
+#[cfg(target_os = "linux")]
+pub(super) use shared::LeaseExecutor;
 
 use super::state_saver::StateSaverHandle;
 use anyhow::{bail, Context, Result};
@@ -59,6 +63,11 @@ pub struct SchedulerRuntime {
     nvml: Option<Nvml>,
     gpu_admission: Option<GpuAdmissionConfig>,
     retry_gpu_admission: bool,
+    deadlines_changed: Arc<tokio::sync::Notify>,
+    #[cfg(target_os = "linux")]
+    lease_links: HashMap<u32, shared::LeaseLink>,
+    #[cfg(target_os = "linux")]
+    runners: HashMap<u32, shared::RunnerLink>,
     executor: Arc<dyn Executor>,
     dirty: bool,                           // Tracks if state has changed since last save
     state_saver: Option<StateSaverHandle>, // Handle for async background state persistence
@@ -79,6 +88,14 @@ pub struct SchedulerRuntime {
 }
 
 impl SchedulerRuntime {
+    fn init_nvml() -> Result<Nvml, nvml_wrapper::error::NvmlError> {
+        // Unit tests supply their own GPU slots and samples, including on reload.
+        if cfg!(test) {
+            return Err(nvml_wrapper::error::NvmlError::DriverNotLoaded);
+        }
+        Nvml::init()
+    }
+
     /// Create a new scheduler runtime with state loading and NVML initialization
     pub fn with_state_path(
         executor: Box<dyn Executor>,
@@ -89,7 +106,7 @@ impl SchedulerRuntime {
         fair_share: gflow::config::FairShareConfig,
     ) -> anyhow::Result<Self> {
         // Try to initialize NVML, but continue without it if it fails
-        let (nvml, gpu_slots) = match Nvml::init() {
+        let (nvml, gpu_slots) = match Self::init_nvml() {
             Ok(nvml) => {
                 let gpu_slots = Self::get_gpus(&nvml);
                 (Some(nvml), gpu_slots)
@@ -179,6 +196,11 @@ impl SchedulerRuntime {
             nvml,
             gpu_admission: None,
             retry_gpu_admission: false,
+            deadlines_changed: Arc::new(tokio::sync::Notify::new()),
+            #[cfg(target_os = "linux")]
+            lease_links: HashMap::new(),
+            #[cfg(target_os = "linux")]
+            runners: HashMap::new(),
             executor: executor_arc,
             dirty: false,
             state_saver: None,
@@ -209,6 +231,25 @@ impl SchedulerRuntime {
             .map(|window| OffHoursWindow::new(window, config.timezone.as_deref()))
             .transpose()?;
         Ok(())
+    }
+
+    pub fn is_shared(&self) -> bool {
+        self.executor.kind() == "lease"
+    }
+
+    pub(super) fn annotate_lease(&self, job: &mut Job) {
+        #[cfg(target_os = "linux")]
+        if self.is_shared() && !job.state.is_final() {
+            let detached = self.runner_missing(job.id);
+            if job.state == JobState::Running {
+                job.alive = Some(!detached);
+            }
+            if detached {
+                job.reason = Some(Box::new(gflow::core::job::JobStateReason::RunnerDetached));
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = job;
     }
 
     pub fn state_writable(&self) -> bool {

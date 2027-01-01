@@ -134,6 +134,14 @@ impl Scheduler {
         &mut self,
         off_hours_remaining: Option<Duration>,
     ) -> Vec<Job> {
+        self.prepare_ready_jobs(off_hours_remaining, |_| true)
+    }
+
+    pub(crate) fn prepare_ready_jobs(
+        &mut self,
+        off_hours_remaining: Option<Duration>,
+        runnable: impl Fn(&JobSpec) -> bool,
+    ) -> Vec<Job> {
         // Update reservation statuses first
         self.update_reservation_statuses();
         // Recompute host RAM from currently running jobs before making new decisions.
@@ -190,6 +198,11 @@ impl Scheduler {
         // Allocate resources for runnable jobs
         let mut available_memory = self.available_memory_mb;
         for job_id in runnable_jobs {
+            // A shared submission can run only while its owner is waiting for a grant.
+            if !self.get_job_spec(job_id).is_some_and(&runnable) {
+                self.enqueue_if_ready(job_id);
+                continue;
+            }
             let Some(idx) = job_id.checked_sub(1).map(|x| x as usize) else {
                 continue;
             };

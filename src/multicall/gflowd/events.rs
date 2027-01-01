@@ -63,8 +63,8 @@ pub enum SchedulerEvent {
     /// A zombie job was detected (runner/session disappeared without a result)
     ZombieJobDetected { job_id: u32 },
 
-    /// Periodic health check trigger
-    PeriodicHealthCheck,
+    /// Reconsider runnable work after a policy change, reconnect or admission retry.
+    ScheduleRequested,
 
     /// A GPU reservation was created
     ReservationCreated { reservation_id: u32 },
@@ -89,7 +89,7 @@ impl SchedulerEvent {
             Self::JobTimedOut { .. } => "job_timed_out",
             Self::JobExecutionFinished { .. } => "job_execution_finished",
             Self::ZombieJobDetected { .. } => "zombie_job_detected",
-            Self::PeriodicHealthCheck => "periodic_health_check",
+            Self::ScheduleRequested => "schedule_requested",
             Self::ReservationCreated { .. } => "reservation_created",
             Self::ReservationCancelled { .. } => "reservation_cancelled",
             Self::DaemonStarted => "daemon_started",

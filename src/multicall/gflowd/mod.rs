@@ -109,5 +109,10 @@ pub async fn run(argv: Vec<OsString>) -> anyhow::Result<()> {
         config.daemon.gpu_poll_interval_secs = gpu_poll_interval_secs;
     }
 
-    server::run(config).await
+    #[cfg(target_os = "linux")]
+    anyhow::ensure!(
+        gflowd.share_internal || crate::multicall::shared::Queue::selected()?.is_none(),
+        "Use 'gflowd up' to start your shared queue or 'gflowd leave' to return to personal mode"
+    );
+    server::run(config, gflowd.share_internal).await
 }

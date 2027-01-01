@@ -126,6 +126,9 @@ fn retry_hints_for_job(job: &Job, log_excerpt: Option<&str>) -> Vec<String> {
         JobState::Running => {
             hints.push("job is still running; inspect logs instead of retrying".to_string());
         }
+        JobState::Unknown => {
+            hints.push("verify the previous execution result before resubmitting".to_string());
+        }
         JobState::Finished => {
             hints.push("job finished successfully; retry is usually unnecessary".to_string());
         }

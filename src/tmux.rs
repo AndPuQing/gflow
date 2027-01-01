@@ -440,24 +440,13 @@ pub fn attach_to_session(name: &str) -> anyhow::Result<()> {
 mod tests {
     use std::process::Command;
     use std::time::{SystemTime, UNIX_EPOCH};
-    use tmux_interface::{KillSession, NewSession, Tmux};
+    use tmux_interface::{NewSession, Tmux};
 
     use super::*;
 
     #[test]
     fn test_tmux_session() {
-        // Skip test if tmux is not usable (not just installed, but actually functional).
-        // `tmux start-server` will fail in sandboxes where tmux can't connect/spawn.
-        let tmux_usable = Command::new("tmux")
-            .arg("start-server")
-            .output()
-            .map(|output| output.status.success())
-            .unwrap_or(false);
-
-        if !tmux_usable {
-            eprintln!(
-                "Skipping test_tmux_session: tmux not usable (not installed or can't connect)"
-            );
+        if !crate::test_support::enter_with_tmux(&mut Command::new("tmux")) {
             return;
         }
 
@@ -477,16 +466,7 @@ mod tests {
 
     #[test]
     fn test_tmux_session_create_reports_duplicate_session() {
-        let tmux_usable = Command::new("tmux")
-            .arg("start-server")
-            .output()
-            .map(|output| output.status.success())
-            .unwrap_or(false);
-
-        if !tmux_usable {
-            eprintln!(
-                "Skipping test_tmux_session_create_reports_duplicate_session: tmux not usable"
-            );
+        if !crate::test_support::enter_with_tmux(&mut Command::new("tmux")) {
             return;
         }
 
@@ -519,14 +499,7 @@ mod tests {
 
     #[test]
     fn test_kill_sessions_batch_over_tmux_argc_limit() {
-        let tmux_usable = Command::new("tmux")
-            .arg("start-server")
-            .output()
-            .map(|output| output.status.success())
-            .unwrap_or(false);
-
-        if !tmux_usable {
-            eprintln!("Skipping test_kill_sessions_batch_over_tmux_argc_limit: tmux not usable");
+        if !crate::test_support::enter_with_tmux(&mut Command::new("tmux")) {
             return;
         }
 
@@ -553,17 +526,6 @@ mod tests {
 
         let results = kill_sessions_batch(&names);
 
-        // Clean up any survivors before asserting so a failure does not leak
-        // test sessions into the user's tmux server.
-        let remaining = get_all_session_names();
-        for name in &names {
-            if remaining.contains(name) {
-                let target = exact_session_target(name);
-                let _ =
-                    Tmux::with_command(KillSession::new().target_session(target.as_str())).output();
-            }
-        }
-
         assert_eq!(results.len(), names.len());
         for (name, result) in &results {
             assert!(result.is_ok(), "session '{}' failed: {:?}", name, result);
@@ -580,14 +542,7 @@ mod tests {
 
     #[test]
     fn test_kill_session_reports_missing_session() {
-        let tmux_usable = Command::new("tmux")
-            .arg("start-server")
-            .output()
-            .map(|output| output.status.success())
-            .unwrap_or(false);
-
-        if !tmux_usable {
-            eprintln!("Skipping test_kill_session_reports_missing_session: tmux not usable");
+        if !crate::test_support::enter_with_tmux(&mut Command::new("tmux")) {
             return;
         }
 
@@ -618,16 +573,7 @@ mod tests {
     /// with two sessions whose names share a prefix.
     #[test]
     fn test_prefix_session_name_does_not_address_a_sibling() {
-        let tmux_usable = Command::new("tmux")
-            .arg("start-server")
-            .output()
-            .map(|output| output.status.success())
-            .unwrap_or(false);
-
-        if !tmux_usable {
-            eprintln!(
-                "Skipping test_prefix_session_name_does_not_address_a_sibling: tmux not usable"
-            );
+        if !crate::test_support::enter_with_tmux(&mut Command::new("tmux")) {
             return;
         }
 

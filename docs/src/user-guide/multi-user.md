@@ -1,76 +1,72 @@
-# Multi-User Usage
+# Share a Linux workstation
 
-gflow's multi-user model is a single machine shared by multiple Unix users, with one shared `gflowd` and one operating-system account per human user.
+Use one shared queue for everyone scheduling the same GPUs. Each person installs the CLI under their own Linux account. The queue owner needs access to NVML to schedule GPUs. No system service, shared login or administrator privileges are required.
 
-`gbatch` records the submitting username from the current shell environment (`USER` or `USERNAME`). By default, `gqueue` and `gstats` show the current user's jobs, so day-to-day usage already feels per-user even when the scheduler is shared.
+**Join only a queue whose owner you trust to run commands as you.** The Linux account running `gflowd` can read stored submissions and supply commands to your connected runner. Granting someone a queue admin role with `gctl approve --admin` gives them management permissions in the CLI. It does not give them access to the owner's files or other users’ commands.
 
-::: warning Security Model
-`gflowd` exposes an HTTP API and does not currently provide authentication or RBAC. If someone can reach the daemon endpoint, they can query scheduler state and send mutating requests.
+## Set up the queue
 
-For multi-user deployments, keep the daemon on `localhost` when possible, or restrict access with SSH, firewall rules, a VPN, or an authenticated proxy.
-:::
+Both Bob and Alice run `uv tool install runqd`. The default executor also needs tmux. If you already run a personal scheduler, let its jobs finish and run `gflowd down` before switching. Disable personal auto-start with `gflowd service uninstall` if you enabled it. Personal and shared queues keep separate histories.
 
-## Recommended Setup
+```bash
+# Bob starts the scheduler
+gflowd up --share
 
-1. Run one shared `gflowd` on the machine.
-2. Give each person a separate Unix account. Do not share one login.
-3. Point every CLI to the same local daemon host and port.
-4. Treat `gflowd` and `gctl` operational commands as administrator-only procedures.
-5. Use projects and reservations to coordinate teams.
+# Alice requests access
+gflowd join bob
 
-## For Administrators
-
-### Run One Shared Daemon
-
-Run a single scheduler for the machine instead of one daemon per user.
-
-```toml
-[daemon]
-host = "localhost"
-port = 59000
+# Bob approves Alice
+gctl approve alice
 ```
 
-- `localhost` is the safest default for shared machines.
-- Use a non-localhost bind address only when you have already planned the network boundary.
-- State and logs are stored under the home directory of the account running `gflowd`; see [Configuration](./configuration#files-and-state).
+Alice can submit immediately after approval. Bob can also approve Alice before she joins. Both accounts remember the queue on this machine. Use `gflowd status` to check the selection.
 
-### Standardize One Local Endpoint
+## Submit a job
 
-Every user should point their CLI to the same local daemon. The default configuration is already `localhost:59000`, so no extra setup is usually needed.
+Activate your training environment, change to the project directory and run the usual commands.
 
-### Enforce Admin/User Boundaries Outside gflow
+```bash
+gbatch -g 1 python train.py
+gqueue
+gjob log @
+gjob attach @
+```
 
-Because gflow has no built-in roles, treat administrator privileges as an operating-system and network concern:
+`gbatch` submits directly to `gflowd`. After the scheduler saves the batch, `gbatch` wakes a local `_runner` under your UID. All your jobs in this queue share that process and one bidirectional connection. The scheduler pushes jobs as soon as resources are assigned. Cancellations and results travel over the same connection. The runner exits after 30 seconds of inactivity once all jobs have settled. Viewing the queue, reading logs and attaching to tmux do not start it.
 
-- Only trusted users should be able to reach the daemon endpoint.
-- Only administrators should manage the daemon lifecycle (`gflowd up`, `gflowd down`, `gflowd restart`).
-- Only administrators should use runtime control commands such as `gctl set-gpus` and team-wide reservation workflows.
-- Avoid exposing `gflowd` directly on `0.0.0.0` unless you also add external access control.
+Every 5 seconds the runner checks that active jobs are still supervised and sends a heartbeat. Routine heartbeats never scan the pending queue or trigger scheduling. The scheduler separately samples GPUs through NVML to detect resources freed by programs outside the queue.
 
-### Standardize Team Metadata
+Linux signals child exits with `SIGCHLD`. The runner and job supervisors use `inotify` to see cancellation and completion markers as they change. The markers also let a restarted runner recover results.
 
-If multiple teams share one scheduler, require project labels:
+Only jobs granted resources start an independent `_exec` process to track their descendants. Each running job gets a private tmux server by default. For direct execution without attach, set `type = "process"` under `[executor]` in your own config. The separate `gbatch --shared` option allows multiple jobs to share GPU memory.
+
+## What the scheduler stores
+
+The owner's `gflowd` stores the command and arguments, working directory, parameters and scheduling settings in its private MessagePack state file (mode `0600`). A script submitted by path must still be accessible to the submitter when the job starts. A script piped to `gbatch -` is stored in the queue. While a job is queued or held, its submitter can use `gjob update` to change its command, parameters, Conda environment or retry limit.
+
+Each batch shares one snapshot of the submitting shell's environment. Automatic retries reuse it. The scheduler drops it once the batch and retries have settled, and keeps job history. A manual `gjob redo` captures the current shell's environment. The CLI skips session variables such as `TMUX`, `SSH_AUTH_SOCK`, `GFLOW_*` settings and common credential names such as `HF_TOKEN` and `AWS_SECRET_ACCESS_KEY`. **Other variables and command arguments can still contain secrets.** Check your environment before submitting.
+
+Logs and the files used to track active jobs stay under the submitter’s `~/.local/share/gflow/leases/` by default. Use `gjob show <job_id>` for the log path and execution phase. Keep `XDG_DATA_HOME` stable and preserve that directory while jobs are active. Pending jobs need no local queue files.
+
+## Manage access and resources
+
+```bash
+gctl members
+gctl approve --admin alice
+gctl revoke carol
+gqueue -u all
+gctl show-gpus
+```
+
+Only the owner manages the daemon and delegates admin access. Admins and the owner can approve members, change resource limits and request cancellation with `gcancel <job_id>`. Finish or cancel a member's active jobs before revoking access. Other users see only queue summaries. The CLI lets only the submitter inspect job details, edit jobs, attach or read logs.
+
+The owner can set project labels and quotas in their config.
 
 ```toml
 [projects]
 known_projects = ["ml-research", "cv-team"]
 require_project = true
-```
 
-Then users submit with:
-
-```bash
-gbatch --project ml-research python train.py
-```
-
-This makes `gqueue --project ...`, `gstats`, and notifications more useful.
-
-### Cap Usage with Quotas
-
-To keep one user or team from starving everyone else, configure per-user /
-per-project quotas:
-
-```toml
 [quota]
 default_user = { max_running_jobs = 4, max_running_gpus = 2, max_queued_jobs = 50 }
 
@@ -78,91 +74,27 @@ default_user = { max_running_jobs = 4, max_running_gpus = 2, max_queued_jobs = 5
 cv-team = { max_running_gpus = 8 }
 ```
 
-Jobs over a running limit stay queued (reason `Quota`) and start when usage
-drops; submissions over `max_queued_jobs` are rejected. Adjust at runtime with
-`gctl quota set --user alice --max-running-gpus 4` and inspect with
-`gctl quota list`. See [Configuration](./configuration.md#resource-quotas).
-
-### Coordinate Scarce GPUs
-
-Use runtime restrictions and reservations when you need to protect capacity:
-
-```bash
-gctl set-gpus 0-3
-gctl reserve create --user alice --gpus 2 --start '2026-01-28 14:00' --duration 2h
-gctl reserve list --active
-```
-
-Reservations are especially useful for demos, deadlines, or shared lab time.
-
-### Observe All Users
-
-Useful administrator views:
-
-```bash
-gqueue -u all
-gstats --user alice
-gctl reserve list --timeline --range 48h
-```
-
-If you need external monitoring or audit hooks, add [Notifications](./notifications).
-
-## For Regular Users
-
-### Use the Default Local Connection
-
-### Submit Jobs as Yourself
-
-- Your job owner is taken from the current shell environment.
-- Do not manually override `USER` or `USERNAME` when using the shared scheduler.
-- Use a separate Unix account for each person instead of a shared account.
-
-### Use the Default Per-User Views
-
-The main overview commands already default to the current user:
-
-```bash
-gqueue
-gstats
-```
-
-Use `gqueue` first when you need to find your own job IDs.
-
-When your team uses project labels, add them consistently:
+Jobs over a running limit stay queued with reason `Quota`. Submissions over the queue depth limit are rejected. See [configuration](./configuration) and the [gctl reference](../reference/gctl-reference).
 
 ```bash
 gbatch --project ml-research python train.py
 gqueue --project ml-research
+gctl quota list
+gctl set-gpus 0-3
+gctl reserve list --active
 ```
 
-### Respect Shared Capacity Rules
+## Restarts and disconnects
 
-- If administrators configured required projects, always pass `--project`.
-- If administrators configured quotas, jobs over a running limit stay queued with reason `Quota`, and submissions over the queue-depth limit are rejected.
-- If GPUs are reserved for another user or restricted with `gctl set-gpus`, your job may remain queued until capacity is available.
-- Ask an administrator before using reservation commands for team-wide scheduling changes.
+- The owner uses `gflowd down` and `gflowd up` to stop and resume scheduling. Running jobs continue. Each local runner reconnects to the original owner and queue. The scheduler restores GPU leases by UUID before dispatching new jobs.
+- If your local `_runner` exits unexpectedly, running jobs can continue. Jobs show `Detached` after 15 seconds without contact. Pending and held jobs stay in the queue and cannot start while offline. Assigned jobs keep their GPU leases. Your next submission to the same queue automatically recovers your jobs. To trigger recovery immediately, submit a short CPU-only job with `gbatch true`.
+- If a job's `_exec` supervisor also disappeared, the job can remain `Detached` after recovery. Confirm that **all descendants** have stopped before an admin runs `gctl reclaim <job_id>`. Reclaim requires a fresh idle NVML reading for every GPU and marks the job `Unknown` without an automatic retry.
+- `gflowd leave` switches the local CLI back to personal mode. It preserves membership and jobs. Your existing runner keeps working with the original scheduler until those jobs settle. The owner must stop the shared daemon first. Join again to use the same queue.
+- Shared protocol v4 uses bidirectional connections and requires matching versions. Before upgrading from an earlier shared protocol, finish or cancel all jobs and stop the shared scheduler. Run `uv tool upgrade runqd` in each account, then restart the scheduler.
+- A host with `KillUserProcesses=yes` can terminate runners, jobs and the owner's scheduler when their login session ends. Keep the relevant sessions open on such systems.
 
-### Know When to Contact an Administrator
+## Trust model
 
-Contact an administrator when:
+This mode is for cooperating users on one Linux host. It authenticates both ends of a local Unix socket using kernel credentials. Shared mode disables TCP and the Web UI. An unavailable queue produces a connection error. The owner controls scheduling. Cancellation depends on the submitter's runner, and users with GPU access can still run programs outside the queue. Independent schedulers cannot coordinate their leases.
 
-- you cannot connect to the shared daemon;
-- you need an exclusive GPU window for a demo or deadline;
-- jobs are blocked by reservations or runtime GPU restrictions;
-- the team wants to change shared project or notification policy.
-
-## Common Patterns
-
-### Shared Workstation
-
-- All users log in to the same machine.
-- `gflowd` listens on `localhost`.
-- Each user runs `gbatch`, `gqueue`, and `gjob` from their own Unix account.
-
-## See Also
-
-- [Configuration](./configuration)
-- [Job Submission](./job-submission)
-- [Tips](./tips)
-- [gctl Reference](../reference/gctl-reference)
-- [gqueue Reference](../reference/gqueue-reference)
+Personal mode executes commands as the daemon account. Anyone who can reach that HTTP API can submit commands. Avoid running a personal listener on a machine shared with untrusted accounts.
