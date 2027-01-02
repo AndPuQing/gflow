@@ -209,7 +209,13 @@ pub(in crate::multicall::gflowd::server) async fn create_job(
         "Received job submission"
     );
 
-    // Validate dependency and submit job
+    // Validate dependency and submit job. External tmux session names are
+    // probed off-lock; the write lock only performs in-memory scheduling.
+    let external_reserved =
+        crate::multicall::gflowd::scheduler_runtime::prefetch_external_run_names(
+            &server_state.scheduler,
+        )
+        .await;
     let (job_id, run_name) = {
         let mut state = server_state.scheduler.write().await;
 
@@ -251,7 +257,10 @@ pub(in crate::multicall::gflowd::server) async fn create_job(
                 .into_response();
         }
 
-        let (job_id, run_name, _job_clone) = match state.submit_job(input).await {
+        let (job_id, run_name, _job_clone) = match state
+            .submit_job_with_reserved(input, external_reserved)
+            .await
+        {
             Ok(result) => result,
             Err(error) => {
                 tracing::warn!(%error, "Job submission failed: project policy validation");
@@ -340,7 +349,12 @@ pub(in crate::multicall::gflowd::server) async fn create_jobs_batch(
     };
     tracing::info!(count = input.len(), "Received batch job submission");
 
-    // Validate and submit jobs
+    // Validate and submit jobs. Probe external tmux session names off-lock.
+    let external_reserved =
+        crate::multicall::gflowd::scheduler_runtime::prefetch_external_run_names(
+            &server_state.scheduler,
+        )
+        .await;
     let (results, _jobs_to_save, _next_job_id) = {
         let mut state = server_state.scheduler.write().await;
 
@@ -385,7 +399,10 @@ pub(in crate::multicall::gflowd::server) async fn create_jobs_batch(
             }
         }
 
-        match state.submit_jobs(input, snapshot).await {
+        match state
+            .submit_jobs_with_reserved(input, snapshot, external_reserved)
+            .await
+        {
             Ok(result) => result,
             Err(error) => {
                 tracing::warn!(%error, "Batch job submission failed: project policy validation");
@@ -444,9 +461,22 @@ pub(in crate::multicall::gflowd::server) async fn get_job(
         return Err(StatusCode::NOT_FOUND);
     };
     state.annotate_lease(&mut job);
+    let needs_liveness = job.state == JobState::Running;
     let executor = state.executor();
     drop(state);
-    executor.annotate_liveness(std::slice::from_mut(&mut job));
+    let job = if needs_liveness {
+        tokio::task::spawn_blocking(move || {
+            executor.annotate_liveness(std::slice::from_mut(&mut job));
+            job
+        })
+        .await
+        .map_err(|error| {
+            tracing::error!(%error, job_id = id, "Job liveness probe failed");
+            StatusCode::INTERNAL_SERVER_ERROR
+        })?
+    } else {
+        job
+    };
     Ok(Json(job))
 }
 
@@ -516,8 +546,10 @@ pub(in crate::multicall::gflowd::server) async fn get_job_log(
 ) -> impl IntoResponse {
     let state = server_state.scheduler.read().await;
 
-    // Check if job exists in memory
-    if state.get_job(id).is_some() {
+    // Check if job exists in memory, then release the lock before filesystem I/O
+    let exists = state.get_job(id).is_some();
+    drop(state);
+    if exists {
         match gflow::paths::get_log_file_path(id) {
             Ok(path) => match gflow::paths::get_data_dir() {
                 Ok(data_dir) => {
@@ -571,8 +603,10 @@ pub(in crate::multicall::gflowd::server) async fn get_job_log_content(
 ) -> Response {
     let state = server_state.scheduler.read().await;
 
-    // Check if job exists in memory
-    if state.get_job(id).is_none() {
+    // Check if job exists in memory, then release the lock before filesystem I/O
+    let exists = state.get_job(id).is_some();
+    drop(state);
+    if !exists {
         return (StatusCode::NOT_FOUND, Json(None::<()>)).into_response();
     }
 
@@ -1086,13 +1120,16 @@ pub(in crate::multicall::gflowd::server) async fn ignore_gpu_process(
         return resp;
     }
 
-    let mut state = server_state.scheduler.write().await;
-    let result = state.ignore_gpu_process(request.gpu_index, request.pid, &server_state.event_bus);
-    let available_after = state.gpu_available(request.gpu_index);
-    drop(state);
+    let result = crate::multicall::gflowd::scheduler_runtime::ignore_gpu_process_async(
+        &server_state.scheduler,
+        request.gpu_index,
+        request.pid,
+        &server_state.event_bus,
+    )
+    .await;
 
     match result {
-        Ok(inserted) => {
+        Ok((inserted, available_after)) => {
             tracing::warn!(
                 gpu_index = request.gpu_index,
                 pid = request.pid,
@@ -1129,11 +1166,32 @@ pub(in crate::multicall::gflowd::server) async fn unignore_gpu_process(
         return resp;
     }
 
-    let mut state = server_state.scheduler.write().await;
-    let removed =
-        state.unignore_gpu_process(request.gpu_index, request.pid, &server_state.event_bus);
-    let available_after = state.gpu_available(request.gpu_index);
-    drop(state);
+    let (removed, available_after) =
+        match crate::multicall::gflowd::scheduler_runtime::unignore_gpu_process_async(
+            &server_state.scheduler,
+            request.gpu_index,
+            request.pid,
+            &server_state.event_bus,
+        )
+        .await
+        {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                tracing::error!(
+                    gpu_index = request.gpu_index,
+                    pid = request.pid,
+                    %error,
+                    "Failed to unignore GPU process"
+                );
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(serde_json::json!({
+                        "error": error.to_string()
+                    })),
+                )
+                    .into_response();
+            }
+        };
 
     if !removed {
         return (

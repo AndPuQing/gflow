@@ -1,3 +1,4 @@
+use super::gpu::GpuObservations;
 use super::*;
 use crate::multicall::gflowd::events::{EventBus, SchedulerEvent};
 use crate::multicall::shared::{stream::GRACE, Action, LeaseReport, Report, Work};
@@ -66,7 +67,7 @@ impl SchedulerRuntime {
             .is_none_or(|w| !w.confirmed || w.seen.elapsed() > GRACE)
     }
 
-    fn notify(&self, id: u32) {
+    pub(super) fn notify(&self, id: u32) {
         if let Some(link) = self
             .scheduler
             .get_job_spec(id)
@@ -165,15 +166,13 @@ impl SchedulerRuntime {
         }
         attempt.phase = phase;
         self.mark_dirty();
-        if let Err(error) = self.persist_shared_changes() {
-            tracing::error!(%error, id, "Failed to persist stop request");
-            return false;
-        }
-        self.notify(id);
+        // Wake the runner only after the stop phase is durably persisted.
+        self.pending_stop_notifications
+            .insert(id, self.dirty_generation);
         true
     }
 
-    fn reserve_attempt(&mut self, job: &mut Job) -> Result<()> {
+    pub(super) fn reserve_attempt(&mut self, job: &mut Job) -> Result<()> {
         let slots = self.scheduler.gpu_slots();
         let gpu_uuids = job
             .gpu_ids
@@ -248,7 +247,12 @@ impl SchedulerRuntime {
         self.persist_shared_changes()
     }
 
-    async fn settle(&mut self, job: Job, code: Option<i32>, events: &EventBus) -> Result<()> {
+    async fn settle(
+        &mut self,
+        job: Job,
+        code: Option<i32>,
+        observations: Option<&GpuObservations>,
+    ) -> Result<SchedulerEvent> {
         let id = job.id;
         let phase = job
             .shared
@@ -282,17 +286,37 @@ impl SchedulerRuntime {
         };
         self.lease_links.remove(&id);
         self.mark_dirty();
-        self.refresh_gpu_slots();
-        self.persist_shared_changes()?;
-        events.publish(SchedulerEvent::JobCompleted {
+        if let Some(observations) = observations {
+            if observations.seq > self.last_applied_gpu_sample {
+                self.apply_gpu_observations_sampled(observations);
+            } else {
+                self.reconcile_gpu_slots();
+            }
+        } else {
+            // Do not run synchronous NVML FFI while holding the write lock.
+            // Reconcile cached state and fail closed on the freed GPUs so an
+            // unverified exit cannot expose a busy device.
+            self.reconcile_gpu_slots();
+            if let Some(indices) = &job.gpu_ids {
+                for slot in self.scheduler.gpu_slots_mut().values_mut() {
+                    if indices.contains(&slot.index) && slot.available {
+                        slot.available = false;
+                        slot.reason = Some(gflow::core::gpu::GpuSlotReason::SampleFailed(
+                            "GPU observation unavailable on exit".into(),
+                        ));
+                    }
+                }
+            }
+        }
+        Ok(SchedulerEvent::JobCompleted {
             job_id: id,
             final_state,
             gpu_ids: job.gpu_ids,
             memory_mb: job.memory_limit_mb,
-        });
-        Ok(())
+        })
     }
 
+    #[allow(dead_code)]
     pub(in crate::multicall::gflowd) fn reclaim(
         &mut self,
         id: u32,
@@ -331,17 +355,16 @@ impl SchedulerRuntime {
         Ok(())
     }
 
-    /// Only active attempts are reported. Return a fresh snapshot for exits
-    /// (including replayed exits) so the runner can remove its durable markers.
-    pub(in crate::multicall::gflowd) async fn apply_reports(
+    async fn apply_reports_inner(
         &mut self,
         uid: u32,
         reports: Vec<LeaseReport>,
-        events: &EventBus,
-    ) -> Result<bool> {
+        observations: Option<&GpuObservations>,
+    ) -> Result<(bool, Vec<SchedulerEvent>, bool)> {
         let mut exited = false;
         let mut schedulable = false;
         let mut new_gpu_lease = false;
+        let mut deferred_events = Vec::new();
         for LeaseReport { id, token, report } in reports {
             exited |= matches!(report, Report::Exited(_));
             let (spec, rt) = self
@@ -362,7 +385,7 @@ impl SchedulerRuntime {
             match report {
                 Report::Exited(code) => {
                     let job = self.get_job(id).context("Missing job")?;
-                    self.settle(job, code, events).await?;
+                    deferred_events.push(self.settle(job, code, observations).await?);
                 }
                 Report::Running => {
                     let link = self.lease_links.entry(id).or_default();
@@ -384,15 +407,53 @@ impl SchedulerRuntime {
                 }
             }
         }
-        self.persist_shared_changes()?;
         if let Some(link) = self.runners.get_mut(&uid) {
             schedulable |= link.seen.elapsed() > GRACE;
             link.seen = Instant::now();
         }
-        if schedulable || (new_gpu_lease && self.has_backfill_candidate()) {
+        let schedule_requested = schedulable || (new_gpu_lease && self.has_backfill_candidate());
+        Ok((exited, deferred_events, schedule_requested))
+    }
+
+    /// Only active attempts are reported. Return a fresh snapshot for exits
+    /// (including replayed exits) so the runner can remove its durable markers.
+    #[allow(dead_code)]
+    pub(in crate::multicall::gflowd) async fn apply_reports(
+        &mut self,
+        uid: u32,
+        reports: Vec<LeaseReport>,
+        events: &EventBus,
+    ) -> Result<bool> {
+        let observations = reports
+            .iter()
+            .any(|report| matches!(report.report, Report::Exited(_)))
+            .then(|| self.gpu_observation_plan(true).sample());
+        let (exited, deferred_events, schedule_requested) = self
+            .apply_reports_inner(uid, reports, observations.as_ref())
+            .await?;
+        self.persist_shared_changes()?;
+        for event in deferred_events {
+            events.publish(event);
+        }
+        if schedule_requested {
             events.publish(SchedulerEvent::ScheduleRequested);
         }
         Ok(exited)
+    }
+
+    /// Production path: settle reports under the state lock, then persist and
+    /// publish events after the lock is released.
+    pub(in crate::multicall::gflowd) async fn apply_reports_unpersisted(
+        &mut self,
+        uid: u32,
+        reports: Vec<LeaseReport>,
+        observations: Option<&GpuObservations>,
+    ) -> Result<(bool, Vec<SchedulerEvent>, bool, bool)> {
+        let dirty_before = self.dirty_generation;
+        let (exited, events, schedule_requested) =
+            self.apply_reports_inner(uid, reports, observations).await?;
+        let changed = self.dirty_generation != dirty_before;
+        Ok((exited, events, schedule_requested, changed))
     }
 
     fn owned_by(&self, id: u32, uid: u32) -> bool {
@@ -404,8 +465,13 @@ impl SchedulerRuntime {
 
     /// Return a fresh snapshot, including unacknowledged grants after a restart.
     /// Never transmit the pending queue or resend payloads for running jobs.
+    #[allow(dead_code)]
     pub(in crate::multicall::gflowd) fn work(&mut self, uid: u32) -> Result<Work> {
         self.persist_shared_changes()?;
+        self.work_unpersisted(uid)
+    }
+
+    pub(in crate::multicall::gflowd) fn work_unpersisted(&mut self, uid: u32) -> Result<Work> {
         let mut work = Work {
             pending: [JobState::Queued, JobState::Hold].into_iter().any(|state| {
                 self.job_ids_by_state(state)
@@ -450,69 +516,172 @@ impl SchedulerRuntime {
 }
 
 pub(super) async fn dispatch(state: &SharedState, events: &EventBus) {
+    // Flush pending mutations and sample NVML outside the scheduler lock.
+    if !super::persistence::persist_pending_state(state, false).await {
+        return;
+    }
+    let observation_plan = { state.read().await.gpu_observation_plan(true) };
+    let Some(observations) = super::gpu::sample_observation_plan(observation_plan).await else {
+        return;
+    };
+
+    let (grants, applied_changes) = {
+        let mut rt = state.write().await;
+        let changes = rt.apply_gpu_observations_sampled(&observations);
+        let off_hours = rt.off_hours.and_then(|w| w.remaining(SystemTime::now()));
+        let jobs = {
+            let SchedulerRuntime {
+                scheduler,
+                runners,
+                lease_links,
+                ..
+            } = &mut *rt;
+            let runners = &*runners;
+            let leases = &*lease_links;
+            scheduler.prepare_ready_jobs(off_hours, |spec, job| {
+                let Some(shared) = &spec.shared else {
+                    return false;
+                };
+                let online = runners
+                    .get(&shared.owner_uid)
+                    .is_some_and(|link| !link.wake.is_closed() && link.seen.elapsed() <= GRACE);
+                // A disconnected or stale grant still occupies the GPU but cannot
+                // promise capacity for backfill. Only the runner can settle it.
+                online
+                    && (job.state == JobState::Queued
+                        || (shared
+                            .attempt
+                            .as_ref()
+                            // TimingOut still holds its lease. Keep the expired
+                            // deadline so no new loan fits during graceful shutdown.
+                            .is_some_and(|a| {
+                                matches!(a.phase, AttemptPhase::Running | AttemptPhase::TimingOut)
+                            })
+                            && leases.get(&job.id).is_some_and(|lease| {
+                                lease.confirmed && lease.seen.elapsed() <= GRACE
+                            })))
+            })
+        };
+        if jobs.is_empty() {
+            return;
+        }
+        rt.mark_dirty();
+        let mut grants = Vec::new();
+        let latest_admission = rt
+            .last_gpu_observations
+            .as_ref()
+            .map(|obs| obs.admission.clone())
+            .unwrap_or_default();
+        for mut job in jobs {
+            if let Err(reason) = rt.check_job_gpu_admission_observed(&job, &latest_admission) {
+                rt.retry_gpu_admission = true;
+                rt.scheduler.defer_gpu_dispatch(job.id, reason);
+                continue;
+            }
+            if let Err(error) = rt.reserve_attempt(&mut job) {
+                tracing::error!(%error, id = job.id, "Deferring incomplete assignment");
+                rt.scheduler.defer_gpu_dispatch(
+                    job.id,
+                    gflow::core::job::scheduling::Decision::DispatchDeferred,
+                );
+                continue;
+            }
+            grants.push(job.id);
+        }
+        // Re-project GPU availability against the newest applied sample before
+        // releasing the write lock so granted GPUs immediately show unavailable.
+        let mut changes = changes;
+        changes.extend(rt.reconcile_gpu_slots());
+        (grants, changes)
+    };
+
+    if !super::persistence::persist_pending_state(state, false).await {
+        tracing::error!("Refusing to grant unpersisted leases");
+        return;
+    }
+
     let mut rt = state.write().await;
-    if rt.persist_shared_changes().is_err() {
-        return;
-    }
-    rt.refresh_gpu_slots();
-    let off_hours = rt.off_hours.and_then(|w| w.remaining(SystemTime::now()));
-    let runtime = &mut *rt;
-    let runners = &runtime.runners;
-    let leases = &runtime.lease_links;
-    let jobs = runtime
-        .scheduler
-        .prepare_ready_jobs(off_hours, |spec, job| {
-            let Some(shared) = &spec.shared else {
-                return false;
-            };
-            let online = runners
-                .get(&shared.owner_uid)
-                .is_some_and(|link| !link.wake.is_closed() && link.seen.elapsed() <= GRACE);
-            // A disconnected or stale grant still occupies the GPU but cannot
-            // promise capacity for backfill. Only the runner can settle it.
-            online
-                && (job.state == JobState::Queued
-                    || (shared
-                        .attempt
-                        .as_ref()
-                        // TimingOut still holds its lease. Keep the expired
-                        // deadline so no new loan fits during graceful shutdown.
-                        .is_some_and(|a| {
-                            matches!(a.phase, AttemptPhase::Running | AttemptPhase::TimingOut)
-                        })
-                        && leases
-                            .get(&job.id)
-                            .is_some_and(|lease| lease.confirmed && lease.seen.elapsed() <= GRACE)))
-        });
-    if jobs.is_empty() {
-        return;
-    }
-    rt.mark_dirty();
-    let mut grants = Vec::new();
-    for mut job in jobs {
-        if let Err(reason) = rt.check_job_gpu_admission(&job) {
-            rt.retry_gpu_admission = true;
-            rt.scheduler.defer_gpu_dispatch(job.id, reason);
-            continue;
-        }
-        if let Err(error) = rt.reserve_attempt(&mut job) {
-            tracing::error!(%error, id = job.id, "Deferring incomplete assignment");
-            rt.scheduler.defer_gpu_dispatch(
-                job.id,
-                gflow::core::job::scheduling::Decision::DispatchDeferred,
-            );
-            continue;
-        }
-        grants.push(job.id);
-    }
-    if let Err(error) = rt.persist_shared_changes() {
-        tracing::error!(%error, "Refusing to grant unpersisted leases");
-        return;
-    }
     for id in grants {
         rt.notify(id);
     }
-    rt.poll_gpu_availability(events);
+    rt.publish_polled_gpu_changes(events, applied_changes);
+}
+
+/// Sample full GPU observations off the state lock for shared report handling.
+pub async fn sample_observations(state: &SharedState) -> Option<GpuObservations> {
+    let plan = { state.read().await.gpu_observation_plan(true) };
+    super::gpu::sample_observation_plan(plan).await
+}
+
+/// Async reclaim path: verify idle GPUs from an off-lock sample, then settle
+/// under a brief state lock and persist outside the lock.
+pub async fn reclaim_async(state: &SharedState, id: u32, events: &Arc<EventBus>) -> Result<()> {
+    // Validate the cheap state conditions before sampling NVML.
+    {
+        let rt = state.read().await;
+        let job = rt.get_job(id).context("Unknown job")?;
+        anyhow::ensure!(
+            job.state == JobState::Running && rt.runner_missing(id),
+            "Only a detached job can be reclaimed"
+        );
+    }
+    let observation_plan = { state.read().await.gpu_observation_plan(true) };
+    let observations = super::gpu::sample_observation_plan(observation_plan)
+        .await
+        .context("GPU observation task failed")?;
+
+    let event = {
+        let mut rt = state.write().await;
+        let job = rt.get_job(id).context("Unknown job")?;
+        anyhow::ensure!(
+            job.state == JobState::Running && rt.runner_missing(id),
+            "Only a detached job can be reclaimed"
+        );
+        let attempt = job
+            .shared
+            .as_ref()
+            .and_then(|s| s.attempt.as_ref())
+            .context("Missing lease")?;
+        for uuid in &attempt.gpu_uuids {
+            anyhow::ensure!(
+                observations
+                    .processes
+                    .iter()
+                    .any(|(u, p)| { u == uuid && p.as_ref().is_ok_and(Vec::is_empty) }),
+                "GPU {uuid} is busy or NVML could not verify it"
+            );
+        }
+        anyhow::ensure!(rt.scheduler.mark_unknown(id), "Could not settle job");
+        rt.lease_links.remove(&id);
+        rt.mark_dirty();
+        if observations.seq > rt.last_applied_gpu_sample {
+            rt.apply_gpu_observations_sampled(&observations);
+        } else {
+            rt.reconcile_gpu_slots();
+        }
+        SchedulerEvent::JobCompleted {
+            job_id: id,
+            final_state: JobState::Unknown,
+            gpu_ids: job.gpu_ids,
+            memory_mb: job.memory_limit_mb,
+        }
+    };
+    let state = Arc::clone(state);
+    let events = Arc::clone(events);
+    let persisted = tokio::spawn(async move {
+        if super::persistence::persist_pending_state(&state, false).await {
+            events.publish(event);
+            true
+        } else {
+            false
+        }
+    })
+    .await
+    .unwrap_or(false);
+    if !persisted {
+        anyhow::bail!("Could not persist reclaimed lease");
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -681,6 +850,8 @@ mod tests {
         assert!(listener.is_empty() && current.is_empty());
         assert!(!rt.dirty);
         assert!(rt.cancel_job(job.id).await);
+        assert!(current.try_recv().is_err());
+        rt.persist_shared_changes().unwrap();
         current.try_recv().unwrap();
         assert!(matches!(
             rt.work(1001).unwrap().assignments[0].2,
@@ -873,13 +1044,29 @@ mod tests {
             JobState::Queued
         );
 
+        struct DirModeGuard {
+            path: std::path::PathBuf,
+        }
+        impl Drop for DirModeGuard {
+            fn drop(&mut self) {
+                use std::os::unix::fs::PermissionsExt;
+                let _ =
+                    std::fs::set_permissions(&self.path, std::fs::Permissions::from_mode(0o700));
+            }
+        }
         let mut rx = poll(&state, vec![]).await;
-        std::fs::create_dir(dir.path().join("state.msgpack.tmp")).unwrap();
+        let _restore = {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o500)).unwrap();
+            DirModeGuard {
+                path: dir.path().to_path_buf(),
+            }
+        };
         dispatch(&state, &EventBus::new(8)).await;
         assert_eq!(rx.try_recv(), Err(mpsc::error::TryRecvError::Disconnected));
         assert!(state.read().await.dirty);
         drop(state);
-        std::fs::remove_dir(dir.path().join("state.msgpack.tmp")).unwrap();
+        drop(_restore);
         let restored = runtime(dir.path(), 0);
         assert_eq!(
             restored.read().await.get_job(job.id).unwrap().state,
@@ -893,13 +1080,32 @@ mod tests {
         let state = runtime(dir.path(), 0);
         let job = grant(&state).await;
         let rx = poll(&state, vec![job]).await;
-        let blocked = dir.path().join("state.msgpack.tmp");
-        std::fs::create_dir(&blocked).unwrap();
-        let mut rt = state.write().await;
-        assert!(!rt.cancel_job(job.id).await);
+        struct DirModeGuard {
+            path: std::path::PathBuf,
+        }
+        impl Drop for DirModeGuard {
+            fn drop(&mut self) {
+                use std::os::unix::fs::PermissionsExt;
+                let _ =
+                    std::fs::set_permissions(&self.path, std::fs::Permissions::from_mode(0o700));
+            }
+        }
+        {
+            let mut rt = state.write().await;
+            assert!(rt.cancel_job(job.id).await);
+        }
+        let _restore = {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o500)).unwrap();
+            DirModeGuard {
+                path: dir.path().to_path_buf(),
+            }
+        };
+        assert!(!persist_pending_state(&state, false).await);
         assert!(rx.is_closed());
+        let mut rt = state.write().await;
         assert!(rt.work(1001).is_err());
-        std::fs::remove_dir(blocked).unwrap();
+        drop(_restore);
         let _new = rt.attach_runner(1001, &EventBus::new(8));
         let work = rt.work(1001).unwrap();
         assert!(matches!(
@@ -929,6 +1135,8 @@ mod tests {
         assert!(work.environments.is_empty());
         assert!(matches!(work.assignments[0].2, Action::Watch));
         assert!(state.write().await.cancel_job(job.id).await);
+        assert!(running.try_recv().is_err());
+        assert!(persist_pending_state(&state, false).await);
         running.try_recv().unwrap();
         drop(state);
 

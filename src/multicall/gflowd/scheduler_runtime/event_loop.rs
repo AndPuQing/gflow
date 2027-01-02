@@ -1,5 +1,6 @@
 use super::super::events::{EventBus, EventEnvelope, SchedulerEvent};
 use super::*;
+use gflow::core::job::scheduling::Decision;
 use std::sync::Arc;
 use std::time::SystemTime;
 use tracing::Instrument;
@@ -232,48 +233,58 @@ pub(super) async fn trigger_scheduling(
     #[cfg(feature = "metrics")]
     let started_at = std::time::Instant::now();
 
-    // Step 1: Prepare jobs for execution (write lock - fast, only NVML queries)
-    let jobs_to_execute = {
-        let mut state_guard = state.write().await;
+    // Step 1a: decide whether GPU observations are needed, then sample NVML
+    // outside the scheduler lock.
+    let observation_plan = {
+        let state_guard = state.read().await;
         let has_queued_gpu_jobs = state_guard
             .job_ids_by_state(JobState::Queued)
             .unwrap_or_default()
             .iter()
             .filter_map(|&job_id| state_guard.scheduler.get_job_runtime(job_id))
             .any(|rt| rt.gpus > 0);
-        let (gpu_processes, admission) = if refresh_released_gpus || has_queued_gpu_jobs {
-            (
-                state_guard.observe_gpu_processes(),
-                state_guard.observe_gpu_admission(),
-            )
-        } else {
-            (Vec::new(), HashMap::new())
-        };
-        state_guard.apply_gpu_observations(&gpu_processes, &admission);
+        (refresh_released_gpus || has_queued_gpu_jobs)
+            .then(|| state_guard.gpu_observation_plan(true))
+    };
+    let mut observations = match observation_plan {
+        Some(plan) => super::gpu::sample_observation_plan(plan).await,
+        None => None,
+    };
 
-        let off_hours_remaining = state_guard
-            .off_hours
-            .and_then(|window| window.remaining(SystemTime::now()));
-        let jobs = state_guard
-            .scheduler
-            .prepare_jobs_for_execution_with_off_hours(off_hours_remaining);
-
-        if jobs.is_empty() && tracing::enabled!(tracing::Level::DEBUG) {
-            log_idle_scheduling_pass(&state_guard.scheduler);
-        }
-
-        if !jobs.is_empty() {
-            // Make new allocations visible before releasing the write lock.
-            // The driver sample remains the same for this scheduling pass.
-            if jobs.iter().any(|job| job.gpus > 0) {
-                state_guard.apply_gpu_observations(&gpu_processes, &admission);
+    // Step 1b: apply the pre-sampled observations, prepare jobs, and mark them
+    // as dispatching so cancellation side effects are deferred until launch
+    // completion. If a GPU job arrived after Step 1a, resample once off-lock.
+    let mut resampled_for_gpu_job = false;
+    let jobs_to_execute = loop {
+        let retry_plan = {
+            let mut state_guard = state.write().await;
+            if let Some(observations) = &observations {
+                state_guard.apply_gpu_observations_sampled(observations);
             }
-            // prepare_jobs_for_execution mutates job state/resources, so we must persist
-            state_guard.mark_dirty();
+            if observations.is_none() && !resampled_for_gpu_job {
+                let has_queued_gpu_jobs = state_guard
+                    .job_ids_by_state(JobState::Queued)
+                    .unwrap_or_default()
+                    .iter()
+                    .filter_map(|&job_id| state_guard.scheduler.get_job_runtime(job_id))
+                    .any(|rt| rt.gpus > 0);
+                if has_queued_gpu_jobs {
+                    Err(state_guard.gpu_observation_plan(true))
+                } else {
+                    Ok(prepare_jobs_under_lock(&mut state_guard))
+                }
+            } else {
+                Ok(prepare_jobs_under_lock(&mut state_guard))
+            }
+        };
+        match retry_plan {
+            Ok(jobs) => break jobs,
+            Err(plan) => {
+                resampled_for_gpu_job = true;
+                observations = super::gpu::sample_observation_plan(plan).await;
+            }
         }
-
-        jobs
-    }; // Lock released here
+    };
 
     if jobs_to_execute.is_empty() {
         #[cfg(feature = "metrics")]
@@ -282,107 +293,187 @@ pub(super) async fn trigger_scheduling(
     }
 
     // Persist the Running transition before spawning any external runner. The
-    // periodic saver still batches ordinary mutations, but a crash in the
-    // handoff window must not leave a durable runner with no corresponding job
-    // state for the next daemon to adopt.
-    {
-        let mut state_guard = state.write().await;
-        state_guard.save_state_if_dirty().await;
-    }
+    // snapshot is captured under a brief lock; serialization and disk I/O run
+    // without holding the scheduler lock.
+    super::persistence::persist_pending_state(state, false).await;
 
     tracing::info!(
         job_count = jobs_to_execute.len(),
         "Prepared jobs for execution"
     );
 
-    // Step 2: Recheck each reservation and launch it.
+    // Step 2: recheck each reservation, sample admission off-lock, and launch
+    // on a blocking thread without holding the scheduler lock.
     let mut failed_dispatches = Vec::new();
+    let mut persist_after_defer = false;
     for job in &jobs_to_execute {
-        let execution = {
-            // Keep the reservation stable until the executor has registered the
-            // runner. Concurrent cancellation needs the write lock.
+        let launch_plan = {
             let state_guard = state.read().await;
             if state_guard.timing_out.contains_key(&job.id)
+                || !state_guard.dispatching.contains(&job.id)
                 || !state_guard
                     .scheduler
                     .get_job_runtime(job.id)
                     .is_some_and(|rt| rt.state == JobState::Running)
             {
-                tracing::info!(
-                    job_id = job.id,
-                    "Skipping execution because state changed before execution"
-                );
-                failed_dispatches.push(job.id);
-                continue;
+                None
+            } else {
+                Some((
+                    state_guard.gpu_admission_plan_for_job(job),
+                    state_guard.executor(),
+                ))
             }
-            state_guard
-                .check_job_gpu_admission(job)
-                .map(|()| state_guard.executor.execute(job))
+        };
+        let Some((admission_plan, executor)) = launch_plan else {
+            failed_dispatches.push(job.id);
+            continue;
         };
 
+        let admission_result = match super::gpu::sample_admission_plan(admission_plan, job.id).await
+        {
+            Some(result) => result,
+            None => Err(Decision::GpuStateUnknown),
+        };
+        if let Err(reason) = admission_result {
+            let mut state_guard = state.write().await;
+            state_guard.dispatching.remove(&job.id);
+            state_guard.deadlines_changed.notify_one();
+            if state_guard.scheduler.defer_gpu_dispatch(job.id, reason) {
+                state_guard.retry_gpu_admission = true;
+                // Re-project the newest applied driver sample now that the
+                // deferred job no longer occupies the GPU.
+                state_guard.reconcile_gpu_slots();
+                state_guard.mark_dirty();
+                persist_after_defer = true;
+            }
+            continue;
+        }
+
+        let still_ready = {
+            let state_guard = state.read().await;
+            !state_guard.timing_out.contains_key(&job.id)
+                && state_guard.dispatching.contains(&job.id)
+                && state_guard
+                    .scheduler
+                    .get_job_runtime(job.id)
+                    .is_some_and(|rt| rt.state == JobState::Running)
+        };
+        if !still_ready {
+            failed_dispatches.push(job.id);
+            continue;
+        }
+
+        let job_for_exec = job.clone();
+        let execution = tokio::task::spawn_blocking(move || executor.execute(&job_for_exec))
+            .await
+            .unwrap_or_else(|error| Err(anyhow::anyhow!("Executor task failed: {error}")));
         match execution {
-            Ok(Ok(())) => {
-                tracing::info!(job_id = job.id, "Executed job");
+            Ok(()) => {
+                let cleanup = {
+                    let mut state_guard = state.write().await;
+                    state_guard.dispatching.remove(&job.id);
+                    state_guard.deadlines_changed.notify_one();
+                    let current_job = state_guard.get_job(job.id);
+                    let current_state = current_job.as_ref().map(|job| job.state);
+                    if current_state == Some(JobState::Running) {
+                        tracing::info!(job_id = job.id, "Executed job");
+                        None
+                    } else {
+                        // The job was cancelled/timed out/finished while the
+                        // executor was starting. The runner is now registered, so
+                        // this completion path owns termination/cleanup.
+                        let cleanup_job = current_job.unwrap_or_else(|| job.clone());
+                        let terminate = cleanup_job.state != JobState::Finished;
+                        Some((state_guard.executor(), cleanup_job, terminate))
+                    }
+                };
+                if let Some((executor, cleanup_job, terminate)) = cleanup {
+                    spawn_post_launch_cleanup(executor, cleanup_job, terminate);
+                }
             }
-            Ok(Err(e)) => {
-                tracing::error!(job_id = job.id, error = ?e, "Failed to execute job");
-                failed_dispatches.push(job.id);
-            }
-            Err(reason) => {
-                let mut state_guard = state.write().await;
-                if state_guard.scheduler.defer_gpu_dispatch(job.id, reason) {
-                    state_guard.retry_gpu_admission = true;
-                    state_guard.refresh_gpu_slots();
-                    state_guard.mark_dirty();
-                    state_guard.save_state_if_dirty().await;
+            Err(error) => {
+                tracing::error!(job_id = job.id, error = ?error, "Failed to execute job");
+                let cleanup = {
+                    let mut state_guard = state.write().await;
+                    let current_job = state_guard.get_job(job.id);
+                    if current_job
+                        .as_ref()
+                        .is_some_and(|job| job.state == JobState::Running)
+                    {
+                        // Keep the job in `dispatching` until Step 3 settles it
+                        // so `timeout_monitor_task` cannot race the settlement.
+                        failed_dispatches.push(job.id);
+                        None
+                    } else {
+                        state_guard.dispatching.remove(&job.id);
+                        state_guard.deadlines_changed.notify_one();
+                        let cleanup_job = current_job.unwrap_or_else(|| job.clone());
+                        let terminate = cleanup_job.state != JobState::Finished;
+                        Some((state_guard.executor(), cleanup_job, terminate))
+                    }
+                };
+                if let Some((executor, cleanup_job, terminate)) = cleanup {
+                    spawn_post_launch_cleanup(executor, cleanup_job, terminate);
                 }
             }
         }
+    }
+
+    if persist_after_defer {
+        super::persistence::persist_pending_state(state, false).await;
     }
 
     // Step 3: Handle failures (write lock - brief)
     if !failed_dispatches.is_empty() {
         let mut failed_jobs = Vec::new();
         let mut retried_jobs = Vec::new();
-        let mut state_guard = state.write().await;
-        for job_id in failed_dispatches {
-            // The deadline may have elapsed after allocation but before
-            // this launch. We know this payload was never started.
-            if state_guard.timing_out.remove(&job_id).is_some() {
-                if state_guard.timeout_job(job_id).await.is_some() {
-                    failed_jobs.push(SchedulerEvent::JobTimedOut {
-                        job_id,
-                        run_name: state_guard
-                            .get_job(job_id)
-                            .and_then(|job| job.run_name.map(|s| s.to_string())),
-                    });
+        let mut dirty = false;
+        {
+            let mut state_guard = state.write().await;
+            for job_id in failed_dispatches {
+                state_guard.dispatching.remove(&job_id);
+                state_guard.deadlines_changed.notify_one();
+                // The deadline may have elapsed after allocation but before
+                // this launch. We know this payload was never started.
+                if !state_guard.terminating.contains(&job_id)
+                    && state_guard.timing_out.remove(&job_id).is_some()
+                {
+                    if state_guard.timeout_job(job_id).await.is_some() {
+                        dirty = true;
+                        failed_jobs.push(SchedulerEvent::JobTimedOut {
+                            job_id,
+                            run_name: state_guard
+                                .get_job(job_id)
+                                .and_then(|job| job.run_name.map(|s| s.to_string())),
+                        });
+                    }
+                    continue;
                 }
-                continue;
-            }
-            let Some(rt) = state_guard.scheduler.get_job_runtime_mut(job_id) else {
-                continue;
-            };
-            let gpu_ids = rt.gpu_ids.take();
-            let had_gpus = gpu_ids.is_some();
-            let memory_mb = rt.memory_limit_mb;
+                let Some(rt) = state_guard.scheduler.get_job_runtime_mut(job_id) else {
+                    continue;
+                };
+                let gpu_ids = rt.gpu_ids.take();
+                let had_gpus = gpu_ids.is_some();
+                let memory_mb = rt.memory_limit_mb;
 
-            if rt.state == JobState::Running {
-                if let Some(retry_job_id) = state_guard.fail_job(job_id).await {
-                    failed_jobs.push(SchedulerEvent::JobCompleted {
-                        job_id,
-                        final_state: JobState::Failed,
-                        gpu_ids,
-                        memory_mb,
-                    });
-                    retried_jobs.extend(retry_job_id);
+                if rt.state == JobState::Running {
+                    if let Some(retry_job_id) = state_guard.fail_job(job_id).await {
+                        dirty = true;
+                        failed_jobs.push(SchedulerEvent::JobCompleted {
+                            job_id,
+                            final_state: JobState::Failed,
+                            gpu_ids,
+                            memory_mb,
+                        });
+                        retried_jobs.extend(retry_job_id);
+                    }
+                }
+
+                if had_gpus {
+                    state_guard.scheduler.refresh_available_memory();
                 }
             }
-
-            if had_gpus {
-                state_guard.scheduler.refresh_available_memory();
-            }
-        }
-        drop(state_guard);
+        } // lock released before publishing/persisting
 
         for event in failed_jobs {
             event_bus.publish(event);
@@ -390,10 +481,59 @@ pub(super) async fn trigger_scheduling(
         for job_id in retried_jobs {
             event_bus.publish(SchedulerEvent::JobSubmitted { job_id });
         }
+        if dirty {
+            super::persistence::persist_pending_state(state, false).await;
+        }
     }
 
     #[cfg(feature = "metrics")]
     gflow::metrics::observe_scheduler_latency("trigger_scheduling", started_at.elapsed());
+}
+
+fn prepare_jobs_under_lock(state_guard: &mut SchedulerRuntime) -> Vec<Job> {
+    let off_hours_remaining = state_guard
+        .off_hours
+        .and_then(|window| window.remaining(SystemTime::now()));
+    let jobs = state_guard
+        .scheduler
+        .prepare_jobs_for_execution_with_off_hours(off_hours_remaining);
+
+    if jobs.is_empty() && tracing::enabled!(tracing::Level::DEBUG) {
+        log_idle_scheduling_pass(&state_guard.scheduler);
+    }
+
+    if !jobs.is_empty() {
+        // Make new allocations visible before releasing the write lock using
+        // the newest applied driver sample.
+        if jobs.iter().any(|job| job.gpus > 0) {
+            state_guard.reconcile_gpu_slots();
+        }
+        for job in &jobs {
+            state_guard.dispatching.insert(job.id);
+        }
+        // prepare_jobs_for_execution mutates job state/resources, so we must persist
+        state_guard.mark_dirty();
+    }
+
+    jobs
+}
+
+fn spawn_post_launch_cleanup(executor: Arc<dyn Executor>, job: Job, terminate: bool) {
+    tokio::spawn(async move {
+        if terminate {
+            let terminate_executor = Arc::clone(&executor);
+            let job_id = job.id;
+            let run_name = job.run_name.as_deref().map(str::to_owned);
+            let _ = tokio::task::spawn_blocking(move || {
+                if let Err(error) = terminate_executor.terminate(job_id, run_name.as_deref()) {
+                    tracing::debug!(job_id, %error, "Deferred terminate failed");
+                }
+            })
+            .await;
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+        let _ = tokio::task::spawn_blocking(move || executor.cleanup(&job)).await;
+    });
 }
 
 #[cfg(test)]
@@ -402,10 +542,7 @@ mod tests {
     use crate::multicall::gflowd::scheduler_runtime::gpu::GpuSample;
     use gflow::core::job::JobStateReason;
     use gflow::core::reservation::{GpuReservation, GpuSpec, ReservationStatus};
-    use std::sync::{
-        atomic::{AtomicUsize, Ordering},
-        OnceLock, Weak,
-    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use tokio::sync::mpsc;
 
     struct RecordingExecutor(mpsc::UnboundedSender<u32>);
@@ -624,7 +761,11 @@ mod tests {
         monitor.abort();
         let mut rt = state.write().await;
         assert!(rx.is_empty());
-        assert!(rt.timing_out.is_empty());
+        assert!(
+            rt.timing_out.is_empty(),
+            "timing_out keys: {:?}",
+            rt.timing_out.keys().collect::<Vec<_>>()
+        );
         assert_eq!(rt.get_job(1).unwrap().state, JobState::Timeout);
         assert_eq!(rt.scheduler.prepare_jobs_for_execution()[0].id, head);
     }
@@ -640,7 +781,7 @@ mod tests {
         });
 
         let events = Arc::new(EventBus::new(8));
-        runtime.fake_gpu_sample = Some(Box::new(|_| {
+        runtime.fake_gpu_sample = Some(std::sync::Arc::new(|_| {
             Ok(GpuSample {
                 utilization: 49,
                 memory_used: 5999,
@@ -650,7 +791,7 @@ mod tests {
         runtime.poll_gpu_availability(&events);
 
         let samples = AtomicUsize::new(0);
-        runtime.fake_gpu_sample = Some(Box::new(move |_| {
+        runtime.fake_gpu_sample = Some(std::sync::Arc::new(move |_| {
             // Selection succeeds, but used memory reaches the limit at launch.
             let at_launch = samples.fetch_add(1, Ordering::Relaxed) == 1;
             Ok(GpuSample {
@@ -733,38 +874,101 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn gpu_admission_keeps_cancellation_out_until_the_executor_registers() {
-        struct CancellationCheckingExecutor {
-            state: Arc<OnceLock<Weak<RwLock<SchedulerRuntime>>>>,
-            started: mpsc::UnboundedSender<u32>,
+    async fn slow_gpu_sampling_does_not_hold_the_scheduler_lock() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let (started_tx, _started_rx) = mpsc::unbounded_channel();
+        let mut runtime = runtime_with_gpu(temp_dir.path().to_path_buf(), started_tx);
+        runtime.gpu_admission = Some(GpuAdmissionConfig {
+            max_utilization_percent: 50,
+            max_memory_used_percent: 60,
+        });
+        let (entered_tx, mut entered_rx) = mpsc::unbounded_channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let release = Arc::new(std::sync::Mutex::new(release_rx));
+        let first = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        runtime.fake_gpu_sample = Some(Arc::new(move |_| {
+            if first.swap(false, Ordering::SeqCst) {
+                let _ = entered_tx.send(());
+                let _ = release.lock().unwrap().recv();
+            }
+            Ok(GpuSample {
+                utilization: 0,
+                memory_used: 0,
+                memory_total: 10000,
+            })
+        }));
+        let _ = runtime.scheduler.submit_job(Job::builder().gpus(1).build());
+        let state = Arc::new(RwLock::new(runtime));
+        let events = Arc::new(EventBus::new(8));
+
+        let scheduler = tokio::spawn({
+            let state = Arc::clone(&state);
+            let events = Arc::clone(&events);
+            async move { trigger_scheduling(&state, &events, true).await }
+        });
+        tokio::time::timeout(Duration::from_secs(3), entered_rx.recv())
+            .await
+            .expect("GPU sampling did not start")
+            .expect("entered channel closed");
+
+        // While NVML is blocked on the blocking thread, state write access and
+        // new submissions must remain responsive.
+        tokio::time::timeout(Duration::from_secs(1), async {
+            let mut runtime = state.write().await;
+            runtime
+                .scheduler
+                .submit_job(Job::builder().gpus(0).submitted_by("cpu").build());
+        })
+        .await
+        .expect("scheduler lock was held during GPU sampling");
+
+        release_tx.send(()).unwrap();
+        scheduler.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn cancellation_during_a_blocked_launch_terminates_the_runner_after_registering() {
+        struct BlockedLaunchExecutor {
+            entered: mpsc::UnboundedSender<u32>,
+            release: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
+            terminated: mpsc::UnboundedSender<u32>,
         }
 
-        impl Executor for CancellationCheckingExecutor {
+        impl Executor for BlockedLaunchExecutor {
             fn execute(&self, job: &Job) -> Result<()> {
-                let state = self.state.get().unwrap().upgrade().unwrap();
-                assert!(
-                    state.try_write().is_err(),
-                    "cancellation could race the launch"
-                );
-                self.started
+                self.entered
                     .send(job.id)
-                    .context("Test executor receiver closed")
+                    .context("Test executor entered receiver closed")?;
+                self.release
+                    .lock()
+                    .unwrap()
+                    .recv()
+                    .context("Test executor release channel closed")?;
+                Ok(())
+            }
+
+            fn terminate(&self, job_id: u32, _run_name: Option<&str>) -> Result<()> {
+                let _ = self.terminated.send(job_id);
+                Ok(())
             }
         }
 
         let temp_dir = tempfile::tempdir().unwrap();
         let (started_tx, mut started_rx) = mpsc::unbounded_channel();
-        let mut runtime = runtime_with_gpu(temp_dir.path().to_path_buf(), started_tx.clone());
-        let state_ref = Arc::new(OnceLock::new());
-        runtime.executor = Arc::new(CancellationCheckingExecutor {
-            state: state_ref.clone(),
-            started: started_tx,
+        let (entered_tx, mut entered_rx) = mpsc::unbounded_channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let (terminated_tx, mut terminated_rx) = mpsc::unbounded_channel();
+        let mut runtime = runtime_with_gpu(temp_dir.path().to_path_buf(), started_tx);
+        runtime.executor = Arc::new(BlockedLaunchExecutor {
+            entered: entered_tx,
+            release: std::sync::Mutex::new(release_rx),
+            terminated: terminated_tx,
         });
         runtime.gpu_admission = Some(GpuAdmissionConfig {
             max_utilization_percent: 50,
             max_memory_used_percent: 60,
         });
-        runtime.fake_gpu_sample = Some(Box::new(|_| {
+        runtime.fake_gpu_sample = Some(std::sync::Arc::new(|_| {
             Ok(GpuSample {
                 utilization: 0,
                 memory_used: 0,
@@ -773,10 +977,39 @@ mod tests {
         }));
         let (job_id, _) = runtime.scheduler.submit_job(Job::builder().gpus(1).build());
         let state = Arc::new(RwLock::new(runtime));
-        assert!(state_ref.set(Arc::downgrade(&state)).is_ok());
+        let events = Arc::new(EventBus::new(8));
 
-        trigger_scheduling(&state, &Arc::new(EventBus::new(8)), false).await;
-        assert_eq!(started_rx.try_recv().unwrap(), job_id);
+        let scheduler = tokio::spawn({
+            let state = Arc::clone(&state);
+            let events = Arc::clone(&events);
+            async move { trigger_scheduling(&state, &events, false).await }
+        });
+        let entered_job = tokio::time::timeout(Duration::from_secs(3), entered_rx.recv())
+            .await
+            .expect("launch did not start")
+            .expect("entered channel closed");
+        assert_eq!(entered_job, job_id);
+
+        // The global state lock is free while the executor is blocked: a
+        // cancellation request must proceed without waiting for the launch.
+        let canceled = {
+            let mut runtime = state.write().await;
+            runtime.cancel_job(job_id).await
+        };
+        assert!(canceled);
+        assert_eq!(
+            state.read().await.get_job(job_id).unwrap().state,
+            JobState::Cancelled
+        );
+
+        release_tx.send(()).unwrap();
+        scheduler.await.unwrap();
+        let terminated_job = tokio::time::timeout(Duration::from_secs(3), terminated_rx.recv())
+            .await
+            .expect("deferred termination did not run")
+            .expect("terminated channel closed");
+        assert_eq!(terminated_job, job_id);
+        assert!(started_rx.try_recv().is_err());
     }
 
     /// Regression: an exclusive job that starts and fails before the GPU
@@ -916,5 +1149,145 @@ mod tests {
     #[tokio::test]
     async fn reservation_cancellation_wakes_scheduler() {
         assert_reservation_release_schedules_job(None).await;
+    }
+
+    #[tokio::test]
+    async fn finish_during_blocked_launch_passes_finished_state_to_cleanup() {
+        struct BlockedCleanupExecutor {
+            entered: mpsc::UnboundedSender<u32>,
+            release: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
+            cleaned_state: mpsc::UnboundedSender<(u32, JobState, bool)>,
+        }
+
+        impl Executor for BlockedCleanupExecutor {
+            fn execute(&self, job: &Job) -> Result<()> {
+                let _ = self.entered.send(job.id);
+                let _ = self.release.lock().unwrap().recv();
+                Ok(())
+            }
+
+            fn cleanup(&self, job: &Job) {
+                let _ = self
+                    .cleaned_state
+                    .send((job.id, job.state, job.auto_close_tmux));
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let (entered_tx, mut entered_rx) = mpsc::unbounded_channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let (cleaned_tx, mut cleaned_rx) = mpsc::unbounded_channel();
+        let mut runtime = SchedulerRuntime::with_state_path(
+            Box::new(BlockedCleanupExecutor {
+                entered: entered_tx,
+                release: std::sync::Mutex::new(release_rx),
+                cleaned_state: cleaned_tx,
+            }),
+            dir.path().to_path_buf(),
+            None,
+            gflow::core::gpu_allocation::GpuAllocationStrategy::Sequential,
+            gflow::config::ProjectsConfig::default(),
+            gflow::config::FairShareConfig::default(),
+        )
+        .unwrap();
+        let (job_id, _) = runtime.scheduler.submit_job(
+            Job::builder()
+                .command("echo fast")
+                .auto_close_tmux(true)
+                .build(),
+        );
+        let state = Arc::new(RwLock::new(runtime));
+        let events = Arc::new(EventBus::new(8));
+
+        let sched = tokio::spawn({
+            let state = Arc::clone(&state);
+            let events = Arc::clone(&events);
+            async move { trigger_scheduling(&state, &events, false).await }
+        });
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(3), entered_rx.recv())
+                .await
+                .unwrap()
+                .unwrap(),
+            job_id
+        );
+        assert!(state.write().await.finish_job(job_id).await);
+        release_tx.send(()).unwrap();
+        sched.await.unwrap();
+
+        let (cleaned_id, cleaned_state, auto_close) =
+            tokio::time::timeout(Duration::from_secs(3), cleaned_rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+        assert_eq!(cleaned_id, job_id);
+        assert_eq!(cleaned_state, JobState::Finished);
+        assert!(auto_close);
+    }
+
+    #[tokio::test]
+    async fn stale_gpu_observations_do_not_overwrite_newer_slot_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let (started_tx, _started_rx) = mpsc::unbounded_channel();
+        let mut runtime = runtime_with_gpu(dir.path().to_path_buf(), started_tx);
+        runtime.scheduler.gpu_slots_mut().insert(
+            "gpu-1".into(),
+            GPUSlot {
+                index: 1,
+                available: true,
+                reason: None,
+                total_memory_mb: None,
+            },
+        );
+        let events = Arc::new(EventBus::new(8));
+
+        let stale_obs = super::super::gpu::GpuObservations {
+            seq: 10,
+            processes: vec![
+                ("test-gpu".into(), Ok(vec![])),
+                ("gpu-1".into(), Ok(vec![])),
+            ],
+            admission: HashMap::new(),
+        };
+        let fresh_obs = super::super::gpu::GpuObservations {
+            seq: 11,
+            processes: vec![
+                ("test-gpu".into(), Ok(vec![9999])),
+                ("gpu-1".into(), Ok(vec![])),
+            ],
+            admission: HashMap::new(),
+        };
+        runtime.apply_gpu_observations_sampled(&fresh_obs);
+        assert_eq!(runtime.gpu_available(0), Some(false));
+        assert_eq!(runtime.gpu_available(1), Some(true));
+
+        // Applying a stale sample must be ignored and reconcile must keep gpu 0 blocked.
+        assert!(runtime
+            .apply_gpu_observations_sampled(&stale_obs)
+            .is_empty());
+        assert_eq!(runtime.gpu_available(0), Some(false));
+        runtime.reconcile_gpu_slots();
+        assert_eq!(runtime.gpu_available(0), Some(false));
+
+        // Because gpu_sample_seq starts at 0 while last_applied_gpu_sample is 11,
+        // ignore/unignore deterministically exercise the overtaken reconcile branch.
+        runtime.fake_gpu_processes = Some(HashMap::from([
+            ("test-gpu".into(), vec![9999]),
+            ("gpu-1".into(), vec![]),
+        ]));
+        let state = Arc::new(RwLock::new(runtime));
+        let (inserted, avail_after_ignore) =
+            super::super::gpu::ignore_gpu_process_async(&state, 0, 9999, &events)
+                .await
+                .unwrap();
+        assert!(inserted);
+        assert_eq!(avail_after_ignore, Some(true));
+
+        let (removed, avail_after_unignore) =
+            super::super::gpu::unignore_gpu_process_async(&state, 0, 9999, &events)
+                .await
+                .unwrap();
+        assert!(removed);
+        assert_eq!(avail_after_unignore, Some(false));
     }
 }

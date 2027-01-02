@@ -142,7 +142,7 @@ impl SchedulerRuntime {
         Ok(())
     }
 
-    fn current_reserved_run_names(&self) -> HashSet<String> {
+    fn current_reserved_run_names(&self, external: &HashSet<String>) -> HashSet<String> {
         let mut reserved_names: HashSet<String> = self
             .scheduler
             .job_specs()
@@ -152,9 +152,10 @@ impl SchedulerRuntime {
             .filter_map(|(spec, _)| spec.run_name.as_ref().map(|name| name.to_string()))
             .collect();
         // Both personal backends expose names to gjob attach/close-sessions.
-        // Shared and in-memory executors have a separate namespace.
+        // Shared and in-memory executors have a separate namespace. External
+        // tmux session names are probed off-lock by the caller.
         if matches!(self.executor.kind(), "tmux" | "process") {
-            reserved_names.extend(gflow::tmux::get_all_session_names());
+            reserved_names.extend(external.iter().cloned());
         }
         reserved_names
     }
@@ -219,11 +220,19 @@ impl SchedulerRuntime {
         job.run_name = Some(CompactString::from(allocated));
     }
 
-    pub async fn submit_job(&mut self, mut job: Job) -> Result<(u32, String, Job)> {
+    pub async fn submit_job(&mut self, job: Job) -> Result<(u32, String, Job)> {
+        self.submit_job_with_reserved(job, HashSet::new()).await
+    }
+
+    pub async fn submit_job_with_reserved(
+        &mut self,
+        mut job: Job,
+        external_reserved: HashSet<String>,
+    ) -> Result<(u32, String, Job)> {
         self.normalize_and_validate_project(&mut job)?;
         self.validate_job_requirements(&job)?;
         self.check_queue_quota(&job, &HashMap::new(), &HashMap::new())?;
-        let mut reserved_names = self.current_reserved_run_names();
+        let mut reserved_names = self.current_reserved_run_names(&external_reserved);
         self.prepare_run_name(&mut job, self.scheduler.next_job_id(), &mut reserved_names);
         let (job_id, run_name) = self.scheduler.submit_job(job);
         self.mark_dirty();
@@ -237,17 +246,28 @@ impl SchedulerRuntime {
     }
 
     /// Submit multiple jobs in a batch
+    #[allow(dead_code)]
     pub async fn submit_jobs(
         &mut self,
         jobs: Vec<Job>,
         snapshot: Option<(uuid::Uuid, gflow::core::scheduler::Environment)>,
+    ) -> Result<(Vec<(u32, String, String)>, Vec<Job>, u32)> {
+        self.submit_jobs_with_reserved(jobs, snapshot, HashSet::new())
+            .await
+    }
+
+    pub async fn submit_jobs_with_reserved(
+        &mut self,
+        jobs: Vec<Job>,
+        snapshot: Option<(uuid::Uuid, gflow::core::scheduler::Environment)>,
+        external_reserved: HashSet<String>,
     ) -> Result<(Vec<(u32, String, String)>, Vec<Job>, u32)> {
         let batch_size = jobs.len();
         if batch_size > 1000 {
             bail!("Batch size exceeds maximum of 1000 jobs");
         }
 
-        let mut reserved_names = self.current_reserved_run_names();
+        let mut reserved_names = self.current_reserved_run_names(&external_reserved);
         let mut normalized_jobs = Vec::with_capacity(batch_size);
         // Queue-depth quotas must account for jobs accepted earlier in this
         // same batch, which are not indexed until `scheduler.submit_job` runs.
@@ -288,10 +308,29 @@ impl SchedulerRuntime {
         Ok((results, submitted_jobs, next_id))
     }
 
+    /// Schedule executor cleanup off the scheduler lock. Tmux cleanup shells
+    /// out and process cleanup touches the filesystem.
+    fn schedule_executor_cleanup(&self, job: Job) {
+        match tokio::runtime::Handle::try_current() {
+            Ok(handle) => {
+                let executor = Arc::clone(&self.executor);
+                handle.spawn(async move {
+                    let _ = tokio::task::spawn_blocking(move || executor.cleanup(&job)).await;
+                });
+            }
+            Err(_) => {
+                // No async runtime (pure unit helper): fall back to direct call.
+                self.executor.cleanup(&job);
+            }
+        }
+    }
+
     // A runner result or tmux callback can arrive before the rest of its
     // process group exits. Only the timeout monitor can settle that group.
     fn can_settle(&mut self, job_id: u32) -> bool {
-        if matches!(self.timing_out.get(&job_id), Some(Some(_))) {
+        if self.terminating.contains(&job_id)
+            || matches!(self.timing_out.get(&job_id), Some(Some(_)))
+        {
             return false;
         }
         self.timing_out.remove(&job_id);
@@ -307,8 +346,11 @@ impl SchedulerRuntime {
             self.mark_dirty();
             // Fetch the job *after* the transition so the executor sees the
             // terminal state (tmux: auto-close the session on Finished).
-            if let Some(job) = self.scheduler.get_job(job_id) {
-                self.executor.cleanup(&job);
+            // A launch in flight owns cleanup until it returns.
+            if !self.dispatching.contains(&job_id) {
+                if let Some(job) = self.scheduler.get_job(job_id) {
+                    self.schedule_executor_cleanup(job);
+                }
             }
         }
         finished
@@ -319,9 +361,9 @@ impl SchedulerRuntime {
             return None;
         }
         let result = self.finalize_job_with_retry(job_id, JobState::Failed).await;
-        if result.is_some() {
+        if result.is_some() && !self.dispatching.contains(&job_id) {
             if let Some(job) = self.scheduler.get_job(job_id) {
-                self.executor.cleanup(&job);
+                self.schedule_executor_cleanup(job);
             }
         }
         result
@@ -334,8 +376,10 @@ impl SchedulerRuntime {
         let result = self.scheduler.fail_job(job_id);
         if result {
             self.mark_dirty();
-            if let Some(job) = self.scheduler.get_job(job_id) {
-                self.executor.cleanup(&job);
+            if !self.dispatching.contains(&job_id) {
+                if let Some(job) = self.scheduler.get_job(job_id) {
+                    self.schedule_executor_cleanup(job);
+                }
             }
         }
         result
@@ -345,9 +389,9 @@ impl SchedulerRuntime {
         let result = self
             .finalize_job_with_retry(job_id, JobState::Timeout)
             .await;
-        if result.is_some() {
+        if result.is_some() && !self.dispatching.contains(&job_id) {
             if let Some(job) = self.scheduler.get_job(job_id) {
-                self.executor.cleanup(&job);
+                self.schedule_executor_cleanup(job);
             }
         }
         result
@@ -370,22 +414,36 @@ impl SchedulerRuntime {
             self.mark_dirty();
 
             // If the job was running, terminate its execution (process executor:
-            // SIGTERM the process group; tmux: send Ctrl-C), then clean up.
-            if was_running {
+            // SIGTERM the process group; tmux: send Ctrl-C), then clean up. A
+            // launch in flight owns these side effects after it finishes.
+            if was_running && !self.dispatching.contains(&job_id) {
                 let job = self.scheduler.get_job(job_id);
-                if let Err(e) = self
-                    .executor
-                    .terminate(job_id, job.as_ref().and_then(|j| j.run_name.as_deref()))
-                {
-                    tracing::error!(job_id, error = %e, "Failed to terminate job on cancel");
-                }
-
-                // Wait a moment for graceful shutdown, then run executor
-                // cleanup (tmux: stop pipe-pane; process: no-op).
-                tokio::time::sleep(Duration::from_millis(500)).await;
-                if let Some(job) = job {
-                    self.executor.cleanup(&job);
-                }
+                let run_name = job
+                    .as_ref()
+                    .and_then(|job| job.run_name.as_deref().map(str::to_owned));
+                let executor = Arc::clone(&self.executor);
+                tokio::spawn(async move {
+                    let terminate_executor = Arc::clone(&executor);
+                    let terminated = tokio::task::spawn_blocking(move || {
+                        terminate_executor.terminate(job_id, run_name.as_deref())
+                    })
+                    .await;
+                    match terminated {
+                        Ok(Ok(())) => {}
+                        Ok(Err(error)) => {
+                            tracing::error!(job_id, %error, "Failed to terminate job on cancel")
+                        }
+                        Err(error) => {
+                            tracing::error!(job_id, %error, "Terminate task failed on cancel")
+                        }
+                    }
+                    // Wait a moment for graceful shutdown, then run executor
+                    // cleanup (tmux: stop pipe-pane; process: no-op).
+                    tokio::time::sleep(Duration::from_millis(500)).await;
+                    if let Some(job) = job {
+                        let _ = tokio::task::spawn_blocking(move || executor.cleanup(&job)).await;
+                    }
+                });
             }
             true
         } else {
@@ -601,5 +659,23 @@ impl SchedulerRuntime {
             .get_job(job_id)
             .ok_or_else(|| format!("Job {} not found", job_id))?;
         Ok((updated_job, updated_fields))
+    }
+}
+
+/// Probe external tmux session names outside the scheduler lock.
+pub async fn prefetch_external_run_names(state: &SharedState) -> HashSet<String> {
+    let needed = {
+        let guard = state.read().await;
+        matches!(guard.executor.kind(), "tmux" | "process")
+    };
+    if !needed {
+        return HashSet::new();
+    }
+    match tokio::task::spawn_blocking(gflow::tmux::get_all_session_names).await {
+        Ok(names) => names,
+        Err(error) => {
+            tracing::error!(%error, "Failed to list tmux sessions off-lock");
+            HashSet::new()
+        }
     }
 }

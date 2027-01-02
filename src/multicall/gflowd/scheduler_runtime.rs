@@ -30,12 +30,18 @@ use off_hours::OffHoursWindow;
 use std::{
     collections::{HashMap, HashSet},
     path::PathBuf,
-    sync::Arc,
+    sync::{atomic::AtomicU64, Arc, Mutex},
     time::Duration,
 };
 use tokio::sync::RwLock;
 
 pub type SharedState = Arc<RwLock<SchedulerRuntime>>;
+
+pub(crate) use gpu::{ignore_gpu_process_async, unignore_gpu_process_async};
+pub(crate) use jobs::prefetch_external_run_names;
+pub(crate) use persistence::persist_pending_state;
+#[cfg(target_os = "linux")]
+pub(crate) use shared::{reclaim_async, sample_observations};
 
 /// State transitions produced while the daemon re-adopts jobs during startup.
 #[derive(Debug, Clone)]
@@ -61,9 +67,12 @@ pub struct SchedulerRuntime {
     scheduler: Scheduler,
     projects_config: gflow::config::ProjectsConfig,
     off_hours: Option<OffHoursWindow>,
-    nvml: Option<Nvml>,
+    nvml: Option<Arc<Nvml>>,
     gpu_admission: Option<GpuAdmissionConfig>,
     retry_gpu_admission: bool,
+    gpu_sample_seq: AtomicU64,
+    last_applied_gpu_sample: u64,
+    last_gpu_observations: Option<gpu::GpuObservations>,
     deadlines_changed: Arc<tokio::sync::Notify>,
     // Personal executors may still be draining a process group. A failed
     // stop has no check and awaits an exit report or explicit intervention.
@@ -72,8 +81,24 @@ pub struct SchedulerRuntime {
     lease_links: HashMap<u32, shared::LeaseLink>,
     #[cfg(target_os = "linux")]
     runners: HashMap<u32, shared::RunnerLink>,
+    /// Shared stop requests awaiting a successful durable save before the
+    /// owning runner is woken.
+    #[cfg(target_os = "linux")]
+    pending_stop_notifications: HashMap<u32, u64>,
     executor: Arc<dyn Executor>,
-    dirty: bool,                           // Tracks if state has changed since last save
+    /// Personal jobs whose synchronous executor launch is currently running on
+    /// a blocking thread. Their lifecycle side effects are deferred to the
+    /// launch completion path so no global lock is held while launching.
+    dispatching: HashSet<u32>,
+    /// Personal jobs whose timeout stop request is running on a blocking
+    /// thread; deadline handling waits for that probe instead of holding the
+    /// scheduler lock across executor FFI.
+    terminating: HashSet<u32>,
+    dirty: bool, // Tracks if state has changed since last save
+    dirty_generation: u64,
+    last_saved_generation: u64,
+    persistence_writer: Arc<Mutex<()>>,
+    committed_generation: Arc<AtomicU64>,
     state_saver: Option<StateSaverHandle>, // Handle for async background state persistence
     state_writable: bool,                  // False when state load/migration failed
     state_load_error: Option<String>,
@@ -113,7 +138,7 @@ impl SchedulerRuntime {
         let (nvml, gpu_slots, gpu_topology) = match Self::init_nvml() {
             Ok(nvml) => {
                 let (slots, topology) = gpu::discover_gpus(&nvml, gpu_allocation_strategy);
-                (Some(nvml), slots, topology)
+                (Some(Arc::new(nvml)), slots, topology)
             }
             Err(e) => {
                 tracing::warn!(
@@ -201,14 +226,25 @@ impl SchedulerRuntime {
             nvml,
             gpu_admission: None,
             retry_gpu_admission: false,
+            gpu_sample_seq: AtomicU64::new(0),
+            last_applied_gpu_sample: 0,
+            last_gpu_observations: None,
             deadlines_changed: Arc::new(tokio::sync::Notify::new()),
             timing_out: HashMap::new(),
             #[cfg(target_os = "linux")]
             lease_links: HashMap::new(),
             #[cfg(target_os = "linux")]
             runners: HashMap::new(),
+            #[cfg(target_os = "linux")]
+            pending_stop_notifications: HashMap::new(),
             executor: executor_arc,
+            dispatching: HashSet::new(),
+            terminating: HashSet::new(),
             dirty: false,
+            dirty_generation: 0,
+            last_saved_generation: 0,
+            persistence_writer: Arc::new(Mutex::new(())),
+            committed_generation: Arc::new(AtomicU64::new(0)),
             state_saver: None,
             state_writable: true,
             state_load_error: None,
@@ -288,6 +324,10 @@ impl SchedulerRuntime {
     /// daemon shutdown).
     pub fn executor(&self) -> Arc<dyn Executor> {
         Arc::clone(&self.executor)
+    }
+
+    pub(in crate::multicall::gflowd) fn is_dirty(&self) -> bool {
+        self.dirty
     }
 
     pub fn journal_writable(&self) -> bool {

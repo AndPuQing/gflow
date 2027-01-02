@@ -236,6 +236,26 @@ impl<'de> Deserialize<'de> for Scheduler {
 }
 
 impl Scheduler {
+    /// Clone the persisted state without runtime-only handles so it can be
+    /// serialized and written on a blocking thread after the scheduler lock is
+    /// released.
+    pub fn persistence_snapshot(&self) -> Scheduler {
+        Scheduler {
+            version: self.version,
+            job_specs: self.job_specs.clone(),
+            job_runtimes: self.job_runtimes.clone(),
+            environments: self.environments.clone(),
+            state_path: self.state_path.clone(),
+            next_job_id: self.next_job_id,
+            allowed_gpu_indices: self.allowed_gpu_indices.clone(),
+            reservations: self.reservations.clone(),
+            next_reservation_id: self.next_reservation_id,
+            fair_share_usage: self.fair_share_usage.clone(),
+            quota_overrides: self.quota_overrides.clone(),
+            ..Scheduler::default()
+        }
+    }
+
     /// Apply persisted state from another Scheduler instance.
     ///
     /// This intentionally does NOT overwrite runtime-only fields like executor,

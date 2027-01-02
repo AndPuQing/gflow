@@ -70,7 +70,9 @@ mod linux {
     use super::super::{state::ServerState, StateSaverHandle};
     use super::Peer;
     use crate::multicall::shared::stream::{Channel, Update, GRACE, PROTOCOL};
-    use crate::multicall::shared::{self, ChangeMember, LeaseReport, Membership, Queue, Role};
+    use crate::multicall::shared::{
+        self, ChangeMember, LeaseReport, Membership, Queue, Report, Role,
+    };
     use anyhow::{ensure, Result};
     use axum::{
         extract::{connect_info::Connected, ConnectInfo, Path, Request, State},
@@ -303,9 +305,13 @@ mod linux {
         request.extensions_mut().insert(peer);
         let response = next.run(request).await;
         if mutation && response.status().is_success() {
-            let mut state = access.server.scheduler.write().await;
-            if let Err(error) = state.persist_shared_changes() {
-                tracing::error!(%error, "Could not persist shared queue change");
+            let saved = crate::multicall::gflowd::scheduler_runtime::persist_pending_state(
+                &access.server.scheduler,
+                false,
+            )
+            .await;
+            if !saved {
+                tracing::error!("Could not persist shared queue change");
                 return (
                     StatusCode::INSUFFICIENT_STORAGE,
                     "Cannot persist queue change",
@@ -335,12 +341,12 @@ mod linux {
     }
     async fn reclaim(State(access): State<Arc<Access>>, Path(id): Path<u32>) -> Response {
         reply(
-            access
-                .server
-                .scheduler
-                .write()
-                .await
-                .reclaim(id, &access.server.event_bus),
+            crate::multicall::gflowd::scheduler_runtime::reclaim_async(
+                &access.server.scheduler,
+                id,
+                &access.server.event_bus,
+            )
+            .await,
         )
     }
     async fn lease(
@@ -391,10 +397,23 @@ mod linux {
         let mut push = true;
         loop {
             if push {
-                let work = {
+                let work = loop {
+                    let saved = crate::multicall::gflowd::scheduler_runtime::persist_pending_state(
+                        &server.scheduler,
+                        false,
+                    )
+                    .await;
+                    ensure!(saved, "Could not persist shared state");
                     let mut rt = server.scheduler.write().await;
                     ensure!(!wake.is_closed(), "Runner connection replaced");
-                    rt.work(peer.0)?
+                    if rt.is_dirty() {
+                        // A mutation landed after the snapshot; persist the
+                        // newer state before handing work to the runner.
+                        drop(rt);
+                        tokio::task::yield_now().await;
+                        continue;
+                    }
+                    break rt.work_unpersisted(peer.0)?;
                 };
                 let idle = !work.pending && work.assignments.is_empty();
                 channel.send(&Update::Work(work)).await?;
@@ -411,11 +430,44 @@ mod linux {
                 message = channel.receive::<Vec<LeaseReport>>() => {
                     let reports = message?;
                     last_seen = tokio::time::Instant::now();
-                    let changed = {
+                    let needs_sample = reports
+                        .iter()
+                        .any(|report| matches!(report.report, Report::Exited(_)));
+                    let observations = if needs_sample {
+                        crate::multicall::gflowd::scheduler_runtime::sample_observations(
+                            &server.scheduler,
+                        )
+                        .await
+                    } else {
+                        None
+                    };
+                    let (changed, deferred_events, schedule_requested) = {
                         let mut rt = server.scheduler.write().await;
                         ensure!(!wake.is_closed(), "Runner connection replaced");
-                        rt.apply_reports(peer.0, reports, &server.event_bus).await?
+                        let (exited, events, schedule_requested, _dirty) = rt
+                            .apply_reports_unpersisted(
+                                peer.0,
+                                reports,
+                                observations.as_ref(),
+                            )
+                            .await?;
+                        (exited, events, schedule_requested)
                     };
+                    let saved =
+                        crate::multicall::gflowd::scheduler_runtime::persist_pending_state(
+                            &server.scheduler,
+                            false,
+                        )
+                        .await;
+                    ensure!(saved, "Could not persist shared report");
+                    for event in deferred_events {
+                        server.event_bus.publish(event);
+                    }
+                    if schedule_requested {
+                        server
+                            .event_bus
+                            .publish(crate::multicall::gflowd::events::SchedulerEvent::ScheduleRequested);
+                    }
                     if !changed {
                         channel.send(&Update::Ack).await?;
                     }

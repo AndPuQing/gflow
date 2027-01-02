@@ -87,7 +87,7 @@ pub(super) struct GpuSample {
 }
 
 #[cfg(test)]
-pub(super) type FakeGpuSampler = Box<dyn Fn(u32) -> Result<GpuSample> + Send + Sync>;
+pub(super) type FakeGpuSampler = Arc<dyn Fn(u32) -> Result<GpuSample> + Send + Sync>;
 
 impl GpuSample {
     fn check(&self, limits: GpuAdmissionConfig) -> Result<(), GpuSlotReason> {
@@ -111,7 +111,283 @@ impl GpuSample {
     }
 }
 
+fn sample_gpu_from_nvml(nvml: &Nvml, index: u32) -> Result<GpuSample> {
+    let device = nvml.device_by_index(index)?;
+    let utilization = device.utilization_rates()?.gpu;
+    let memory = device.memory_info()?;
+    Ok(GpuSample {
+        utilization,
+        memory_used: memory.used,
+        memory_total: memory.total,
+    })
+}
+
+fn gpu_reason_to_decision(reason: &GpuSlotReason) -> Decision {
+    match reason {
+        GpuSlotReason::Threshold(_) => Decision::GpuThreshold,
+        _ => Decision::GpuStateUnknown,
+    }
+}
+
+#[derive(Clone)]
+pub(super) struct GpuProcessPlan {
+    nvml: Option<Arc<Nvml>>,
+    slots: Vec<(GpuUuid, u32)>,
+    #[cfg(test)]
+    fake: Option<HashMap<GpuUuid, Vec<u32>>>,
+}
+
+impl GpuProcessPlan {
+    pub(super) fn sample(self) -> Vec<GpuProcessObservation> {
+        #[cfg(test)]
+        if let Some(fake) = self.fake {
+            return fake
+                .iter()
+                .map(|(uuid, pids)| (uuid.clone(), Ok(pids.clone())))
+                .collect();
+        }
+        let Some(nvml) = self.nvml else {
+            return Vec::new();
+        };
+        self.slots
+            .into_iter()
+            .map(|(uuid, index)| {
+                let outcome = {
+                    let device = nvml.device_by_index(index);
+                    match device {
+                        Ok(device) => (|| -> Result<Vec<u32>> {
+                            anyhow::ensure!(device.uuid()? == uuid, "GPU identity changed");
+                            Ok(device
+                                .running_compute_processes()?
+                                .into_iter()
+                                .map(|process| process.pid)
+                                .collect())
+                        })(),
+                        Err(error) => Err(error.into()),
+                    }
+                };
+                (uuid, outcome.map_err(|error| error.to_string()))
+            })
+            .collect()
+    }
+}
+
+#[derive(Clone)]
+pub(super) struct GpuTargetProcessPlan {
+    nvml: Option<Arc<Nvml>>,
+    gpu_index: u32,
+    uuid: GpuUuid,
+    #[cfg(test)]
+    fake: Option<HashMap<GpuUuid, Vec<u32>>>,
+}
+
+impl GpuTargetProcessPlan {
+    fn sample(self) -> Result<Vec<u32>> {
+        #[cfg(test)]
+        if let Some(fake) = self.fake {
+            return Ok(fake.get(&self.uuid).cloned().unwrap_or_default());
+        }
+        let nvml = self
+            .nvml
+            .context("NVML is unavailable; GPU process inspection is not supported")?;
+        let device = nvml
+            .device_by_index(self.gpu_index)
+            .with_context(|| format!("Failed to inspect GPU {}", self.gpu_index))?;
+        anyhow::ensure!(device.uuid()? == self.uuid, "GPU identity changed");
+        let mut pids = device
+            .running_compute_processes()
+            .with_context(|| {
+                format!(
+                    "Failed to inspect running processes on GPU {}",
+                    self.gpu_index
+                )
+            })?
+            .into_iter()
+            .map(|process| process.pid)
+            .collect::<Vec<_>>();
+        pids.sort_unstable();
+        pids.dedup();
+        Ok(pids)
+    }
+}
+
+#[derive(Clone)]
+pub(super) struct GpuAdmissionPlan {
+    nvml: Option<Arc<Nvml>>,
+    limits: Option<GpuAdmissionConfig>,
+    indices: Vec<u32>,
+    #[cfg(test)]
+    fake_sample: Option<FakeGpuSampler>,
+}
+
+impl GpuAdmissionPlan {
+    fn sample(&self, index: u32) -> Result<GpuSample> {
+        #[cfg(test)]
+        if let Some(sample) = &self.fake_sample {
+            return sample(index);
+        }
+        let nvml = self.nvml.as_ref().context("NVML is unavailable")?;
+        sample_gpu_from_nvml(nvml, index)
+    }
+
+    fn check_one(&self, index: u32, limits: GpuAdmissionConfig) -> Result<(), GpuSlotReason> {
+        self.sample(index)
+            .map_err(|error| GpuSlotReason::SampleFailed(error.to_string()))?
+            .check(limits)
+    }
+
+    pub(super) fn check_job(self, job_id: u32) -> Result<(), Decision> {
+        let Some(limits) = self.limits else {
+            return Ok(());
+        };
+        for &index in &self.indices {
+            if let Err(reason) = self.check_one(index, limits) {
+                tracing::info!(job_id, gpu = index, %reason, "GPU admission deferred launch");
+                return Err(gpu_reason_to_decision(&reason));
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn sample_failures(self) -> GpuAdmissionObservations {
+        let Some(limits) = self.limits else {
+            return HashMap::new();
+        };
+        self.indices
+            .iter()
+            .filter_map(|&index| {
+                self.check_one(index, limits)
+                    .err()
+                    .map(|reason| (index, reason))
+            })
+            .collect()
+    }
+}
+
+#[derive(Clone)]
+pub(super) struct GpuObservationPlan {
+    pub(super) seq: u64,
+    processes: GpuProcessPlan,
+    admission: GpuAdmissionPlan,
+}
+
+#[derive(Clone)]
+pub(crate) struct GpuObservations {
+    pub(super) seq: u64,
+    pub(super) processes: Vec<GpuProcessObservation>,
+    pub(super) admission: GpuAdmissionObservations,
+}
+
+impl GpuObservationPlan {
+    pub(super) fn sample(self) -> GpuObservations {
+        let GpuObservationPlan {
+            seq,
+            processes,
+            admission,
+        } = self;
+        GpuObservations {
+            seq,
+            processes: processes.sample(),
+            admission: admission.sample_failures(),
+        }
+    }
+}
+
+pub(super) async fn sample_observation_plan(plan: GpuObservationPlan) -> Option<GpuObservations> {
+    match tokio::task::spawn_blocking(move || plan.sample()).await {
+        Ok(observations) => Some(observations),
+        Err(error) => {
+            tracing::error!(%error, "GPU observation task failed");
+            None
+        }
+    }
+}
+
+pub(super) async fn sample_admission_plan(
+    plan: GpuAdmissionPlan,
+    job_id: u32,
+) -> Option<Result<(), Decision>> {
+    match tokio::task::spawn_blocking(move || plan.check_job(job_id)).await {
+        Ok(result) => Some(result),
+        Err(error) => {
+            tracing::error!(job_id, %error, "GPU admission task failed");
+            None
+        }
+    }
+}
+
 impl SchedulerRuntime {
+    pub(super) fn gpu_observation_plan(&self, include_admission: bool) -> GpuObservationPlan {
+        let seq = self
+            .gpu_sample_seq
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            + 1;
+        let slots = self
+            .scheduler
+            .gpu_slots()
+            .iter()
+            .map(|(uuid, slot)| (uuid.clone(), slot.index))
+            .collect::<Vec<_>>();
+        let indices = slots.iter().map(|(_, index)| *index).collect::<Vec<_>>();
+        GpuObservationPlan {
+            seq,
+            processes: GpuProcessPlan {
+                nvml: self.nvml.clone(),
+                slots,
+                #[cfg(test)]
+                fake: self.fake_gpu_processes.clone(),
+            },
+            admission: GpuAdmissionPlan {
+                nvml: self.nvml.clone(),
+                limits: include_admission.then_some(self.gpu_admission).flatten(),
+                indices: if include_admission {
+                    indices
+                } else {
+                    Vec::new()
+                },
+                #[cfg(test)]
+                fake_sample: self.fake_gpu_sample.clone(),
+            },
+        }
+    }
+
+    pub(super) fn gpu_admission_plan_for_job(&self, job: &Job) -> GpuAdmissionPlan {
+        GpuAdmissionPlan {
+            nvml: self.nvml.clone(),
+            limits: self.gpu_admission,
+            indices: job
+                .gpu_ids
+                .clone()
+                .map(|ids| ids.to_vec())
+                .unwrap_or_default(),
+            #[cfg(test)]
+            fake_sample: self.fake_gpu_sample.clone(),
+        }
+    }
+
+    fn gpu_target_process_plan(&self, gpu_index: u32) -> Result<GpuTargetProcessPlan> {
+        if !self.scheduler.has_gpu_index(gpu_index) {
+            anyhow::bail!(
+                "Invalid GPU index {} (scheduler does not manage that GPU)",
+                gpu_index
+            );
+        }
+        let uuid = self
+            .scheduler
+            .gpu_slots()
+            .iter()
+            .find(|(_, slot)| slot.index == gpu_index)
+            .map(|(uuid, _)| uuid.clone())
+            .context("Missing GPU slot")?;
+        Ok(GpuTargetProcessPlan {
+            nvml: self.nvml.clone(),
+            gpu_index,
+            uuid,
+            #[cfg(test)]
+            fake: self.fake_gpu_processes.clone(),
+        })
+    }
+
     pub(in crate::multicall::gflowd) fn set_gpu_admission(
         &mut self,
         limits: Option<GpuAdmissionConfig>,
@@ -125,18 +401,8 @@ impl SchedulerRuntime {
             return sample(index);
         }
 
-        let device = self
-            .nvml
-            .as_ref()
-            .context("NVML is unavailable")?
-            .device_by_index(index)?;
-        let utilization = device.utilization_rates()?.gpu;
-        let memory = device.memory_info()?;
-        Ok(GpuSample {
-            utilization,
-            memory_used: memory.used,
-            memory_total: memory.total,
-        })
+        let nvml = self.nvml.as_ref().context("NVML is unavailable")?;
+        sample_gpu_from_nvml(nvml, index)
     }
 
     fn check_gpu_admission(
@@ -147,22 +413,6 @@ impl SchedulerRuntime {
         self.gpu_sample(index)
             .map_err(|error| GpuSlotReason::SampleFailed(error.to_string()))?
             .check(limits)
-    }
-
-    pub(super) fn check_job_gpu_admission(&self, job: &Job) -> Result<(), Decision> {
-        if let (Some(limits), Some(indices)) = (self.gpu_admission, &job.gpu_ids) {
-            for &index in indices {
-                self.check_gpu_admission(index, limits)
-                    .map_err(|reason| {
-                        tracing::info!(job_id = job.id, gpu = index, %reason, "GPU admission deferred launch");
-                        match reason {
-                            GpuSlotReason::Threshold(_) => Decision::GpuThreshold,
-                            _ => Decision::GpuStateUnknown,
-                        }
-                    })?;
-            }
-        }
-        Ok(())
     }
 
     pub(super) fn observe_gpu_admission(&self) -> GpuAdmissionObservations {
@@ -214,7 +464,46 @@ impl SchedulerRuntime {
             .collect()
     }
 
-    /// Apply a GPU process sample to the current running jobs and report slot changes.
+    /// Check a job's allocated GPUs against an already-applied admission sample.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub(super) fn check_job_gpu_admission_observed(
+        &self,
+        job: &Job,
+        admission_failures: &GpuAdmissionObservations,
+    ) -> Result<(), Decision> {
+        if self.gpu_admission.is_some() {
+            if let Some(indices) = &job.gpu_ids {
+                for &index in indices {
+                    if let Some(reason) = admission_failures.get(&index) {
+                        tracing::info!(job_id = job.id, gpu = index, %reason, "GPU admission deferred launch");
+                        return Err(gpu_reason_to_decision(reason));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn apply_gpu_observations_sampled(
+        &mut self,
+        observations: &GpuObservations,
+    ) -> HashMap<u32, bool> {
+        if observations.seq <= self.last_applied_gpu_sample {
+            return HashMap::new();
+        }
+        self.last_applied_gpu_sample = observations.seq;
+        self.last_gpu_observations = Some(observations.clone());
+        self.apply_gpu_observations(&observations.processes, &observations.admission)
+    }
+
+    /// Re-project GPU slot availability using the newest applied NVML sample.
+    pub(super) fn reconcile_gpu_slots(&mut self) -> HashMap<u32, bool> {
+        let Some(observations) = self.last_gpu_observations.clone() else {
+            return HashMap::new();
+        };
+        self.apply_gpu_observations(&observations.processes, &observations.admission)
+    }
+
     pub(super) fn apply_gpu_observations(
         &mut self,
         observations: &[GpuProcessObservation],
@@ -385,13 +674,38 @@ impl SchedulerRuntime {
     }
 
     pub(super) fn refresh_gpu_slots(&mut self) -> HashMap<u32, bool> {
-        let observations = self.observe_gpu_processes();
-        let admission = self.observe_gpu_admission();
-        self.apply_gpu_observations(&observations, &admission)
+        let seq = self
+            .gpu_sample_seq
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            + 1;
+        let observations = GpuObservations {
+            seq,
+            processes: self.observe_gpu_processes(),
+            admission: self.observe_gpu_admission(),
+        };
+        self.apply_gpu_observations_sampled(&observations)
     }
 
+    #[allow(dead_code)]
     pub(super) fn poll_gpu_availability(&mut self, event_bus: &EventBus) {
-        let mut changes = self.refresh_gpu_slots();
+        let changes = self.refresh_gpu_slots();
+        self.publish_polled_gpu_changes(event_bus, changes);
+    }
+
+    pub(super) fn poll_gpu_availability_sampled(
+        &mut self,
+        observations: &GpuObservations,
+        event_bus: &EventBus,
+    ) {
+        let changes = self.apply_gpu_observations_sampled(observations);
+        self.publish_polled_gpu_changes(event_bus, changes);
+    }
+
+    pub(super) fn publish_polled_gpu_changes(
+        &mut self,
+        event_bus: &EventBus,
+        mut changes: HashMap<u32, bool>,
+    ) {
         // A scheduling pass can update a slot between polls. Include those
         // changes along with any transitions discovered by this poll.
         for slot in self.scheduler.gpu_slots_mut().values() {
@@ -429,52 +743,7 @@ impl SchedulerRuntime {
         }
     }
 
-    fn current_compute_processes_on_gpu(&self, gpu_index: u32) -> Result<Vec<u32>> {
-        let nvml = self
-            .nvml
-            .as_ref()
-            .context("NVML is unavailable; GPU process inspection is not supported")?;
-
-        if !self.scheduler.has_gpu_index(gpu_index) {
-            anyhow::bail!(
-                "Invalid GPU index {} (scheduler does not manage that GPU)",
-                gpu_index,
-            );
-        }
-
-        let device = nvml
-            .device_by_index(gpu_index)
-            .with_context(|| format!("Failed to inspect GPU {}", gpu_index))?;
-        let mut pids = device
-            .running_compute_processes()
-            .with_context(|| format!("Failed to inspect running processes on GPU {}", gpu_index))?
-            .into_iter()
-            .map(|proc| proc.pid)
-            .collect::<Vec<_>>();
-        pids.sort_unstable();
-        pids.dedup();
-        Ok(pids)
-    }
-
-    pub fn ignore_gpu_process(
-        &mut self,
-        gpu_index: u32,
-        pid: u32,
-        event_bus: &EventBus,
-    ) -> Result<bool> {
-        let current_pids = self.current_compute_processes_on_gpu(gpu_index)?;
-        if !current_pids.contains(&pid) {
-            anyhow::bail!("PID {} is not currently running on GPU {}", pid, gpu_index);
-        }
-
-        let inserted = self
-            .ignored_gpu_processes
-            .insert(IgnoredGpuProcess { gpu_index, pid });
-        let changes = self.refresh_gpu_slots();
-        self.publish_gpu_availability_changes(event_bus, changes, inserted.then_some(gpu_index));
-        Ok(inserted)
-    }
-
+    #[allow(dead_code)]
     pub fn unignore_gpu_process(&mut self, gpu_index: u32, pid: u32, event_bus: &EventBus) -> bool {
         let removed = self
             .ignored_gpu_processes
@@ -493,6 +762,66 @@ impl SchedulerRuntime {
         processes.sort_unstable();
         processes
     }
+}
+
+pub(crate) async fn ignore_gpu_process_async(
+    state: &SharedState,
+    gpu_index: u32,
+    pid: u32,
+    event_bus: &EventBus,
+) -> Result<(bool, Option<bool>)> {
+    let target_plan = { state.read().await.gpu_target_process_plan(gpu_index)? };
+    let current_pids = tokio::task::spawn_blocking(move || target_plan.sample())
+        .await
+        .context("GPU process inspection task failed")??;
+    if !current_pids.contains(&pid) {
+        anyhow::bail!("PID {} is not currently running on GPU {}", pid, gpu_index);
+    }
+    let observation_plan = {
+        let guard = state.read().await;
+        guard.gpu_target_process_plan(gpu_index)?;
+        guard.gpu_observation_plan(true)
+    };
+    let observations = sample_observation_plan(observation_plan)
+        .await
+        .context("GPU observation task failed")?;
+    let mut guard = state.write().await;
+    guard.gpu_target_process_plan(gpu_index)?;
+    let inserted = guard
+        .ignored_gpu_processes
+        .insert(IgnoredGpuProcess { gpu_index, pid });
+    let changes = if observations.seq > guard.last_applied_gpu_sample {
+        guard.apply_gpu_observations_sampled(&observations)
+    } else {
+        guard.reconcile_gpu_slots()
+    };
+    guard.publish_gpu_availability_changes(event_bus, changes, inserted.then_some(gpu_index));
+    let available_after = guard.gpu_available(gpu_index);
+    Ok((inserted, available_after))
+}
+
+pub(crate) async fn unignore_gpu_process_async(
+    state: &SharedState,
+    gpu_index: u32,
+    pid: u32,
+    event_bus: &EventBus,
+) -> Result<(bool, Option<bool>)> {
+    let observation_plan = { state.read().await.gpu_observation_plan(true) };
+    let observations = sample_observation_plan(observation_plan)
+        .await
+        .context("GPU observation task failed")?;
+    let mut guard = state.write().await;
+    let removed = guard
+        .ignored_gpu_processes
+        .remove(&IgnoredGpuProcess { gpu_index, pid });
+    let changes = if observations.seq > guard.last_applied_gpu_sample {
+        guard.apply_gpu_observations_sampled(&observations)
+    } else {
+        guard.reconcile_gpu_slots()
+    };
+    guard.publish_gpu_availability_changes(event_bus, changes, removed.then_some(gpu_index));
+    let available_after = guard.gpu_available(gpu_index);
+    Ok((removed, available_after))
 }
 
 fn block_gpu_admission(slot: &mut GPUSlot, reason: &GpuSlotReason) {

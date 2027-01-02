@@ -103,8 +103,13 @@ pub async fn run(
     loop {
         tokio::select! {
             _ = tokio::time::sleep_until(deadline.unwrap_or_else(tokio::time::Instant::now)), if deadline.is_some() => {
-                perform_save(&shared_state).await;
-                deadline = None;
+                let saved = perform_save(&shared_state).await;
+                let still_dirty = shared_state.read().await.is_dirty();
+                if !saved || still_dirty {
+                    deadline = Some(tokio::time::Instant::now() + save_interval);
+                } else {
+                    deadline = None;
+                }
             }
 
             // Message from scheduler or shutdown coordinator
@@ -115,9 +120,10 @@ pub async fn run(
                         tracing::trace!("Save request queued");
                     }
                     Some(StateSaverMessage::Shutdown) => {
-                        // Shutdown requested - save immediately regardless of dirty state
+                        // Shutdown requested - flush dirty state, retrying boundedly
+                        // if concurrent mutations land mid-write.
                         tracing::info!("State saver received shutdown signal");
-                        perform_save(&shared_state).await;
+                        flush_on_shutdown(&shared_state).await;
                         tracing::info!("Final state save completed, state saver exiting");
                         break;
                     }
@@ -126,7 +132,7 @@ pub async fn run(
                         tracing::warn!("State saver channel closed unexpectedly");
                         if deadline.is_some() {
                             tracing::info!("Performing final save before exit");
-                            perform_save(&shared_state).await;
+                            flush_on_shutdown(&shared_state).await;
                         }
                         break;
                     }
@@ -138,20 +144,36 @@ pub async fn run(
     tracing::info!("State saver task finished");
 }
 
-/// Perform a state save operation
+/// Perform a state save operation.
 ///
-/// This acquires a write lock on the scheduler state and calls
-/// save_state_if_dirty(), which only saves if the dirty flag is set.
-async fn perform_save(shared_state: &SharedState) {
+/// The scheduler lock is only held to capture a snapshot; serialization and
+/// disk I/O run on a blocking thread after the lock is released.
+async fn flush_on_shutdown(shared_state: &SharedState) {
+    const MAX_FLUSH_ATTEMPTS: usize = 8;
+    for _ in 0..MAX_FLUSH_ATTEMPTS {
+        if !perform_save(shared_state).await {
+            break;
+        }
+        if !shared_state.read().await.is_dirty() {
+            break;
+        }
+    }
+}
+
+async fn perform_save(shared_state: &SharedState) -> bool {
     let start = std::time::Instant::now();
 
-    let mut state = shared_state.write().await;
-    state.save_state_if_dirty().await;
+    let saved =
+        crate::multicall::gflowd::scheduler_runtime::persist_pending_state(shared_state, false)
+            .await;
 
     let elapsed = start.elapsed();
-    if elapsed.as_millis() > 100 {
+    if !saved {
+        tracing::error!("State save failed after {}ms", elapsed.as_millis());
+    } else if elapsed.as_millis() > 100 {
         tracing::warn!("State save took {}ms (slow I/O)", elapsed.as_millis());
     } else {
         tracing::trace!("State save completed in {}ms", elapsed.as_millis());
     }
+    saved
 }

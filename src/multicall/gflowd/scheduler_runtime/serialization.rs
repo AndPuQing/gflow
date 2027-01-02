@@ -159,6 +159,79 @@ pub fn load_state_auto(state_dir: &Path) -> Result<Option<Scheduler>> {
     Ok(None)
 }
 
+/// Serialize and write scheduler state to an explicit temp path.
+///
+/// The caller chooses a unique temp path and finalizes it with an atomic
+/// rename after validating the snapshot generation. This keeps serialization
+/// and disk I/O out of scheduler locks.
+pub fn write_state_temp(
+    scheduler: &Scheduler,
+    state_dir: &Path,
+    format: SerializationFormat,
+    durable: bool,
+    tmp_path: &Path,
+) -> Result<usize> {
+    std::fs::create_dir_all(state_dir).context(format!(
+        "Failed to create directory {}",
+        state_dir.display()
+    ))?;
+
+    let bytes = serialize(scheduler, format)?;
+
+    use std::io::Write;
+    let mut options = std::fs::OpenOptions::new();
+    options.create(true).truncate(true).write(true);
+    #[cfg(unix)]
+    if durable {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(tmp_path)?;
+    let write_result = (|| -> Result<()> {
+        file.write_all(&bytes)
+            .with_context(|| format!("Failed to write to {}", tmp_path.display()))?;
+        if durable {
+            file.sync_all()?;
+        }
+        Ok(())
+    })();
+    drop(file);
+    if let Err(error) = write_result {
+        let _ = std::fs::remove_file(tmp_path);
+        return Err(error);
+    }
+    Ok(bytes.len())
+}
+
+/// Atomically replace the state file with a previously written temp file.
+pub fn finalize_state_temp(
+    tmp_path: &Path,
+    state_dir: &Path,
+    format: SerializationFormat,
+    durable: bool,
+    bytes_len: usize,
+) -> Result<()> {
+    let path = state_dir.join(format!("state.{}", format.extension()));
+    std::fs::rename(tmp_path, &path).context(format!(
+        "Failed to rename {} to {}",
+        tmp_path.display(),
+        path.display()
+    ))?;
+    if durable {
+        std::fs::File::open(state_dir)?.sync_all()?;
+    }
+    tracing::debug!(
+        "Saved state to {} ({} bytes, {} format)",
+        path.display(),
+        bytes_len,
+        match format {
+            SerializationFormat::Json => "JSON",
+            SerializationFormat::MessagePack => "MessagePack",
+        }
+    );
+    Ok(())
+}
+
 /// Save scheduler state to disk
 ///
 /// Uses atomic write (write to temp file, then rename) to prevent corruption.
@@ -169,56 +242,9 @@ pub fn save_state(
     durable: bool,
 ) -> Result<()> {
     let filename = format!("state.{}", format.extension());
-    let path = state_dir.join(&filename);
     let tmp_path = state_dir.join(format!("{}.tmp", filename));
-
-    // Ensure parent directory exists
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)
-            .context(format!("Failed to create directory {}", parent.display()))?;
-    }
-
-    // Serialize to bytes
-    let bytes = serialize(scheduler, format)?;
-
-    // Write to temporary file
-    use std::io::Write;
-    let mut options = std::fs::OpenOptions::new();
-    options.create(true).truncate(true).write(true);
-    #[cfg(unix)]
-    if durable {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    let mut file = options.open(&tmp_path)?;
-    file.write_all(&bytes)
-        .with_context(|| format!("Failed to write to {}", tmp_path.display()))?;
-    if durable {
-        file.sync_all()?;
-    }
-    drop(file);
-
-    // Atomic rename
-    std::fs::rename(&tmp_path, &path).context(format!(
-        "Failed to rename {} to {}",
-        tmp_path.display(),
-        path.display()
-    ))?;
-
-    if durable {
-        std::fs::File::open(state_dir)?.sync_all()?;
-    }
-    tracing::debug!(
-        "Saved state to {} ({} bytes, {} format)",
-        path.display(),
-        bytes.len(),
-        match format {
-            SerializationFormat::Json => "JSON",
-            SerializationFormat::MessagePack => "MessagePack",
-        }
-    );
-
-    Ok(())
+    let bytes_len = write_state_temp(scheduler, state_dir, format, durable, &tmp_path)?;
+    finalize_state_temp(&tmp_path, state_dir, format, durable, bytes_len)
 }
 
 #[cfg(test)]

@@ -833,3 +833,230 @@ async fn prefers_newer_journal_snapshot_and_truncates_after_state_save() {
         JobState::Finished
     );
 }
+
+#[tokio::test]
+async fn failed_save_keeps_dirty_and_next_save_persists_the_latest_state() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut runtime = SchedulerRuntime::with_state_path(
+        Box::new(NoopExecutor),
+        dir.path().to_path_buf(),
+        None,
+        gflow::core::gpu_allocation::GpuAllocationStrategy::Sequential,
+        gflow::config::ProjectsConfig::default(),
+        gflow::config::FairShareConfig::default(),
+    )
+    .unwrap();
+    let (job_id, _) = runtime.scheduler.submit_job(
+        Job::builder()
+            .command("echo persisted")
+            .submitted_by("tester")
+            .build(),
+    );
+    runtime.mark_dirty();
+    let generation = runtime.dirty_generation;
+    struct DirModeGuard {
+        path: std::path::PathBuf,
+    }
+    impl Drop for DirModeGuard {
+        fn drop(&mut self) {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ =
+                    std::fs::set_permissions(&self.path, std::fs::Permissions::from_mode(0o700));
+            }
+        }
+    }
+    let _restore = {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o500)).unwrap();
+        }
+        DirModeGuard {
+            path: dir.path().to_path_buf(),
+        }
+    };
+    let state = Arc::new(RwLock::new(runtime));
+    assert!(!super::persistence::persist_pending_state(&state, false).await);
+    assert!(state.read().await.dirty);
+    drop(_restore);
+
+    // A newer mutation before the retry must not be masked by the dirty flag.
+    let (second_id, _) = state
+        .write()
+        .await
+        .scheduler
+        .submit_job(Job::builder().command("echo second").build());
+    state.write().await.mark_dirty();
+    assert!(super::persistence::persist_pending_state(&state, false).await);
+    {
+        let runtime = state.read().await;
+        assert!(!runtime.dirty);
+        assert!(runtime.last_saved_generation >= generation);
+    }
+    let saved = std::fs::read(dir.path().join("state.msgpack")).unwrap();
+    let loaded: Scheduler = rmp_serde::from_slice(&saved).unwrap();
+    assert!(loaded.get_job(job_id).is_some());
+    assert!(loaded.get_job(second_id).is_some());
+}
+
+#[tokio::test]
+async fn concurrent_persist_pending_state_writes_valid_state() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut runtime = SchedulerRuntime::with_state_path(
+        Box::new(NoopExecutor),
+        dir.path().to_path_buf(),
+        None,
+        gflow::core::gpu_allocation::GpuAllocationStrategy::Sequential,
+        gflow::config::ProjectsConfig::default(),
+        gflow::config::FairShareConfig::default(),
+    )
+    .unwrap();
+    let mut job_ids = Vec::new();
+    for i in 0..20 {
+        let (job_id, _) = runtime.scheduler.submit_job(
+            Job::builder()
+                .command(format!("echo job-{i}"))
+                .submitted_by("tester")
+                .build(),
+        );
+        job_ids.push(job_id);
+    }
+    runtime.mark_dirty();
+    let state = Arc::new(RwLock::new(runtime));
+
+    let mut tasks = Vec::new();
+    for _ in 0..8 {
+        let state = Arc::clone(&state);
+        tasks.push(tokio::spawn(async move {
+            super::persistence::persist_pending_state(&state, false).await
+        }));
+    }
+    for task in tasks {
+        assert!(task.await.unwrap());
+    }
+    assert!(!state.read().await.dirty);
+
+    let saved = std::fs::read(dir.path().join("state.msgpack")).unwrap();
+    let loaded: Scheduler = rmp_serde::from_slice(&saved).unwrap();
+    for job_id in job_ids {
+        assert!(loaded.get_job(job_id).is_some());
+    }
+    let leftover_tmps = std::fs::read_dir(dir.path())
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_name().to_string_lossy().contains(".tmp."))
+        .count();
+    assert_eq!(leftover_tmps, 0);
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn shared_persist_fails_closed_when_unwritable_or_journal_applied_and_clean() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut runtime = SchedulerRuntime::with_state_path(
+        Box::new(LeaseExecutor),
+        dir.path().to_path_buf(),
+        None,
+        gflow::core::gpu_allocation::GpuAllocationStrategy::Sequential,
+        gflow::config::ProjectsConfig::default(),
+        gflow::config::FairShareConfig::default(),
+    )
+    .unwrap();
+    runtime.state_writable = false;
+    runtime.dirty = false;
+    let state = Arc::new(RwLock::new(runtime));
+    assert!(!super::persistence::persist_pending_state(&state, false).await);
+
+    {
+        let mut guard = state.write().await;
+        guard.state_writable = true;
+        guard.journal_applied = true;
+        guard.dirty = false;
+    }
+    assert!(!super::persistence::persist_pending_state(&state, false).await);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn state_saver_retries_after_failed_save_and_flushes_shutdown() {
+    use crate::multicall::gflowd::state_saver::{run as run_state_saver, StateSaverHandle};
+    use std::os::unix::fs::PermissionsExt;
+
+    struct DirModeGuard {
+        path: std::path::PathBuf,
+    }
+    impl Drop for DirModeGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::set_permissions(&self.path, std::fs::Permissions::from_mode(0o700));
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = SchedulerRuntime::with_state_path(
+        Box::new(NoopExecutor),
+        dir.path().to_path_buf(),
+        None,
+        gflow::core::gpu_allocation::GpuAllocationStrategy::Sequential,
+        gflow::config::ProjectsConfig::default(),
+        gflow::config::FairShareConfig::default(),
+    )
+    .unwrap();
+    let state = Arc::new(RwLock::new(runtime));
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    let handle = StateSaverHandle::new(tx);
+    state.write().await.set_state_saver(handle.clone());
+    let task = tokio::spawn(run_state_saver(
+        Arc::clone(&state),
+        rx,
+        Duration::from_millis(40),
+    ));
+    handle.set_task_handle(task);
+
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o500)).unwrap();
+    let restore = DirModeGuard {
+        path: dir.path().to_path_buf(),
+    };
+    let job_id = {
+        let mut rt = state.write().await;
+        let (job_id, _) = rt
+            .scheduler
+            .submit_job(Job::builder().command("echo retry").build());
+        rt.mark_dirty();
+        job_id
+    };
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(state.read().await.dirty);
+
+    drop(restore);
+    let cleared = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if !state.read().await.dirty {
+                break true;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    })
+    .await
+    .unwrap_or(false);
+    assert!(
+        cleared,
+        "state_saver did not retry after transient save failure"
+    );
+
+    let shutdown_id = {
+        let mut rt = state.write().await;
+        let (id, _) = rt
+            .scheduler
+            .submit_job(Job::builder().command("echo shutdown").build());
+        rt.mark_dirty();
+        id
+    };
+    handle.shutdown_and_wait().await.unwrap();
+
+    let saved = std::fs::read(dir.path().join("state.msgpack")).unwrap();
+    let loaded: Scheduler = rmp_serde::from_slice(&saved).unwrap();
+    assert!(loaded.get_job(job_id).is_some());
+    assert!(loaded.get_job(shutdown_id).is_some());
+}
