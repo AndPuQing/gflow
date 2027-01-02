@@ -106,6 +106,10 @@ impl Occupancy {
             .filter_map(move |&(id, release)| (release > Release::By(time)).then_some(id))
     }
 
+    pub(super) fn is_idle(&self, gpu: u32) -> bool {
+        self.gpus[&gpu].occupants.is_empty()
+    }
+
     pub(super) fn compatible(&self, gpu: u32, rt: &JobRuntime) -> bool {
         self.gpus
             .get(&gpu)
@@ -445,6 +449,65 @@ mod tests {
         blocked_by(&s, late, head);
         s.finish_job(blocker).unwrap();
         assert_eq!(dispatch(&mut s), [head]);
+    }
+
+    #[test]
+    fn fragmentation_aware_backfill_leaves_a_local_pair_in_the_same_pass() {
+        use crate::core::gpu_allocation::GpuLink;
+        let mut s = machine(4);
+        s.gpu_topology = GpuTopology::discover(4, |i, j| {
+            if i / 2 == j / 2 {
+                GpuLink::Node
+            } else {
+                GpuLink::System
+            }
+        });
+        // The fourth card is busy. A single-GPU loan should use its peer,
+        // leaving the intact pair for a second loan in this scheduling pass.
+        s.set_allowed_gpu_indices(Some(vec![3]));
+        let busy = s.submit_job(job(1, 100, Some(1200)).build()).0;
+        assert_eq!(dispatch(&mut s), [busy]);
+        s.set_allowed_gpu_indices(None);
+        let head = s.submit_job(job(4, 90, None).build()).0;
+        let long = s.submit_job(job(1, 80, None).build()).0;
+        let single = s.submit_job(job(1, 70, Some(120)).build()).0;
+        let pair = s.submit_job(job(2, 60, Some(120)).build()).0;
+        assert_eq!(dispatch(&mut s), [single, pair]);
+        blocked_by(&s, long, head);
+        assert_eq!(
+            s.get_job_runtime(single).unwrap().gpu_ids.as_deref(),
+            Some(&[2][..])
+        );
+        assert_eq!(
+            s.get_job_runtime(pair).unwrap().gpu_ids.as_deref(),
+            Some(&[0, 1][..])
+        );
+    }
+
+    #[test]
+    fn fragmentation_aware_sharing_preserves_idle_cards_within_vram_limits() {
+        use crate::core::gpu_allocation::GpuLink;
+        let mut s = machine(4);
+        s.gpu_topology = GpuTopology::discover(4, |i, j| match (i, j) {
+            (0, 1) | (2, 3) => GpuLink::NvLink,
+            _ => GpuLink::System,
+        });
+        let shared = |mb| {
+            job(1, 90, None)
+                .shared(true)
+                .gpu_memory_limit_mb(mb)
+                .build()
+        };
+        s.set_allowed_gpu_indices(Some(vec![3]));
+        s.submit_job(shared(4096));
+        assert_eq!(dispatch(&mut s), [1]);
+        s.set_allowed_gpu_indices(None);
+        s.submit_job(shared(4096));
+        s.submit_job(shared(1));
+        s.submit_job(job(2, 80, None).build());
+        let jobs = s.prepare_jobs_for_execution();
+        let placements: Vec<_> = jobs.iter().map(|j| j.gpu_ids.as_deref().unwrap()).collect();
+        assert_eq!(placements, [&[3][..], &[2][..], &[0, 1][..]]);
     }
 
     #[test]

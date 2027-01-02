@@ -79,7 +79,7 @@ gpu_allocation_strategy = "topology" # default
 # gpu_allocation_strategy = "random"
 ```
 
-- `topology` prefers well-connected groups for multi-GPU jobs. See [GPU management](./gpu-management).
+- `topology` favors fast connections for the current job and keeps idle GPU groups intact when placements tie. See [GPU management](./gpu-management).
 - `sequential`: deterministic, prefer lower GPU indices first.
 - `random`: randomize GPU selection order each scheduling cycle.
 

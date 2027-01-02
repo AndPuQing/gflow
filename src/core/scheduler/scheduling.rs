@@ -305,7 +305,10 @@ impl Scheduler {
                 }
             }
             let gpus = match self.gpu_allocation_strategy {
-                GpuAllocationStrategy::Topology => self.gpu_topology.select(&candidates, count),
+                GpuAllocationStrategy::Topology => {
+                    self.gpu_topology
+                        .select(&candidates, count, |gpu| used.is_idle(gpu))
+                }
                 _ => GpuIds::from_slice(&candidates[..count]),
             };
             if let Some(plan) = long.as_ref() {

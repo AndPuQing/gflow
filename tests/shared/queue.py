@@ -338,12 +338,16 @@ assert all(child.wait() == 0 for child in children)
         TEST_NVML_TOPOLOGY=str(topology))
     probes = topology.read_bytes()
     assert probes.count(b"n") == 29 and probes.count(b"p") == 27, probes
+    # A single job should take the unpaired card even though GPU 2 sorts
+    # first. The next job must get the NVLink pair while the first is live.
+    cli("bob", "gctl", "set-gpus", "2,5,6")
     cli("bob", "gctl", "quota", "set", "--user", "alice", "--max-running-jobs", "1")
-    cli("alice", "gbatch", "sh", "-c", "touch live; exec sleep 100",
+    cli("alice", "gbatch", "-g", "1", "sh", "-c", 'echo "$CUDA_VISIBLE_DEVICES" > live; exec sleep 100',
         GFLOW_EXECUTOR__TYPE="process")
     wait(lambda: (ALICE / "live").exists(), "running job before quota change")
     supervisor = pid("alice", "--supervise", 21)
-    cli("alice", "gbatch", "touch", "released", GFLOW_EXECUTOR__TYPE="process")
+    cli("alice", "gbatch", "-g", "2", "sh", "-c", 'echo "$CUDA_VISIBLE_DEVICES" > released',
+        GFLOW_EXECUTOR__TYPE="process")
     expect(22, "Queued")
     time.sleep(0.5)
     before = switches(supervisor)
@@ -352,9 +356,12 @@ assert all(child.wait() == 0 for child in children)
     assert delta < 5, ("supervisor polling a sleeping child", delta)
     cli("bob", "gctl", "quota", "remove", "--user", "alice")
     wait(lambda: jobs()[22]["state"] == "Finished", "quota change did not wake queue", 3)
-    assert (ALICE / "released").exists()
+    assert (ALICE / "live").read_text().strip() == "GPU-test-5"
+    assert (ALICE / "released").read_text().strip() == "GPU-test-2,GPU-test-6"
+    print("PASS single GPU job preserves the NVLink pair for a two-GPU job")
     cli("alice", "gcancel", "21")
     expect(21, "Cancelled")
+    cli("bob", "gctl", "set-gpus", "all")
     cli("alice", "gbatch", "--time", "00:00:01", "sleep", "100", GFLOW_EXECUTOR__TYPE="process")
     wait(lambda: jobs()[23]["state"] == "Timeout", "deadline did not stop job", 5)
     print(f"PASS quota change, completion, cancel and timeout with hourly GPU sampling, "

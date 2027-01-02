@@ -9,7 +9,7 @@ use strum::{Display, EnumString};
 #[serde(rename_all = "snake_case")]
 #[strum(serialize_all = "snake_case", ascii_case_insensitive)]
 pub enum GpuAllocationStrategy {
-    /// Prefer close multi-GPU groups, breaking ties by index.
+    /// Prefer close GPU groups, preserving idle groups when placements tie.
     #[default]
     Topology,
     /// Keep deterministic ordering (lowest indices first).
@@ -32,12 +32,30 @@ pub(crate) enum GpuLink {
     NvLink,
 }
 
-type Cost = [usize; GpuLink::NvLink as usize + 1];
+const LEVELS: usize = GpuLink::NvLink as usize + 1;
+type LinkCounts = [usize; LEVELS];
+
+/// Field order is the scheduling policy. Minimize weak paths within the job
+/// first, then the number of whole GPUs consumed, then strong links lost
+/// among idle GPUs. Ascending traversal breaks any remaining ties by index.
+#[derive(Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
+struct Cost {
+    within: LinkCounts,
+    idle_taken: usize,
+    lost: LinkCounts,
+}
 
 /// Symmetric topology stored once per pair, indexed by physical NVML index.
 /// Row j holds links to GPUs 0..j. Never saved with the queue.
 #[derive(Default)]
 pub(crate) struct GpuTopology(Vec<Vec<GpuLink>>);
+
+/// Per-allocation view of the cached topology. Only eligible, completely
+/// idle cards can form a group for a subsequent exclusive job.
+struct Placement<'a> {
+    topology: &'a GpuTopology,
+    idle_links: Vec<Option<LinkCounts>>,
+}
 
 impl GpuTopology {
     pub(crate) fn discover(count: usize, mut query: impl FnMut(usize, usize) -> GpuLink) -> Self {
@@ -56,22 +74,70 @@ impl GpuTopology {
         }
     }
 
+    fn link(&self, a: u32, b: u32) -> GpuLink {
+        self.0[a.max(b) as usize][a.min(b) as usize]
+    }
+
     /// Candidates have already passed all admission checks and are sorted.
-    pub(crate) fn select(&self, candidates: &[u32], count: usize) -> GpuIds {
+    pub(crate) fn select(
+        &self,
+        candidates: &[u32],
+        count: usize,
+        is_idle: impl Fn(u32) -> bool,
+    ) -> GpuIds {
         debug_assert!(count <= candidates.len());
-        if count < 2
-            || candidates.len() == count
-            || candidates.iter().any(|&i| i as usize >= self.0.len())
-        {
+        if count == 0 || candidates.len() == count {
             return GpuIds::from_slice(&candidates[..count]);
         }
+        if candidates.iter().any(|&i| i as usize >= self.0.len()) {
+            // Uniform or unavailable topology. Pack compatible shared jobs
+            // first and preserve index order within each class.
+            let mut selected: GpuIds = candidates
+                .iter()
+                .copied()
+                .filter(|&gpu| !is_idle(gpu))
+                .chain(candidates.iter().copied().filter(|&gpu| is_idle(gpu)))
+                .take(count)
+                .collect();
+            selected.sort_unstable();
+            return selected;
+        }
+
+        // Count each idle pair once. This avoids rescoring the entire
+        // complement of every group visited in the combination search.
+        let mut idle_links = vec![None::<LinkCounts>; self.0.len()];
+        for (i, &gpu) in candidates.iter().enumerate() {
+            if !is_idle(gpu) {
+                continue;
+            }
+            let mut links = LinkCounts::default();
+            for &other in &candidates[..i] {
+                if let Some(peer) = &mut idle_links[other as usize] {
+                    let level = LEVELS - 1 - self.link(gpu, other) as usize;
+                    links[level] += 1;
+                    peer[level] += 1;
+                }
+            }
+            idle_links[gpu as usize] = Some(links);
+        }
+        let placement = Placement {
+            topology: self,
+            idle_links,
+        };
 
         // At most C(16,8) = 12,870 groups. On larger hosts start from the
         // best pair, then minimize the added cost of each subsequent GPU.
-        let exact = if candidates.len() <= 16 { count } else { 2 };
+        let exact = if candidates.len() <= 16 {
+            count
+        } else {
+            count.min(2)
+        };
         let mut best = GpuIds::new();
-        let mut cost = [usize::MAX; GpuLink::NvLink as usize + 1];
-        self.search(
+        let mut cost = Cost {
+            within: [usize::MAX; LEVELS],
+            ..Cost::default()
+        };
+        placement.search(
             candidates,
             exact,
             &mut GpuIds::new(),
@@ -84,18 +150,31 @@ impl GpuTopology {
                 .iter()
                 .copied()
                 .filter(|gpu| !best.contains(gpu))
-                .min_by_key(|&gpu| self.extend_cost(Cost::default(), &best, gpu))
+                .min_by_key(|&gpu| placement.extend_cost(Cost::default(), &best, gpu))
                 .expect("enough eligible GPUs");
             best.push(next);
         }
         best.sort_unstable();
         best
     }
+}
 
+impl Placement<'_> {
     fn extend_cost(&self, mut cost: Cost, group: &[u32], gpu: u32) -> Cost {
+        let idle = &self.idle_links[gpu as usize];
+        if let Some(links) = idle {
+            cost.idle_taken += 1;
+            for (lost, incident) in cost.lost.iter_mut().zip(links) {
+                *lost += incident;
+            }
+        }
         for &other in group {
-            let link = self.0[gpu.max(other) as usize][gpu.min(other) as usize];
-            cost[link as usize] += 1;
+            let link = self.topology.link(gpu, other) as usize;
+            cost.within[link] += 1;
+            // The first endpoint already removed this link from the pool.
+            if idle.is_some() && self.idle_links[other as usize].is_some() {
+                cost.lost[LEVELS - 1 - link] -= 1;
+            }
         }
         cost
     }
@@ -152,10 +231,10 @@ mod tests {
             }
         });
         let all = [0, 1, 2, 3, 4, 5, 6, 7];
-        assert_eq!(&topology.select(&all, 2)[..], &[0, 1]);
+        assert_eq!(&topology.select(&all, 2, |_| true)[..], &[0, 1]);
         // Starting from the best pair would force cross-socket traffic.
-        assert_eq!(&topology.select(&all, 4)[..], &[2, 4, 6, 7]);
-        assert_eq!(&topology.select(&[1, 2, 3, 6, 7], 2)[..], &[2, 6]);
+        assert_eq!(&topology.select(&all, 4, |_| true)[..], &[2, 4, 6, 7]);
+        assert_eq!(&topology.select(&[1, 2, 3, 6, 7], 2, |_| true)[..], &[2, 6]);
         assert_eq!(queries, 28);
     }
 
@@ -165,8 +244,43 @@ mod tests {
             (0, 1) | (2, 3) | (2, 4) => HostBridge,
             _ => Node,
         });
-        assert_eq!(&topology.select(&[0, 1, 2, 3, 4], 3)[..], &[2, 3, 4]);
-        assert_eq!(&topology.select(&[0, 1, 2, 3, 4], 2)[..], &[0, 1]);
+        assert_eq!(
+            &topology.select(&[0, 1, 2, 3, 4], 3, |_| true)[..],
+            &[2, 3, 4]
+        );
+        assert_eq!(&topology.select(&[0, 1, 2, 3, 4], 2, |_| true)[..], &[0, 1]);
+    }
+
+    #[test]
+    fn topology_preserves_the_larger_switch_group_when_pairs_tie() {
+        let topology = GpuTopology::discover(6, |i, j| {
+            if j < 4 || i >= 4 {
+                SingleSwitch
+            } else {
+                System
+            }
+        });
+        // Taking any two cards on the first switch would fragment its quartet.
+        let all = [0, 1, 2, 3, 4, 5];
+        assert_eq!(&topology.select(&all, 2, |_| true)[..], &[4, 5]);
+        // With GPU 5 unavailable the first job still gets a local pair.
+        assert_eq!(&topology.select(&all[..5], 2, |_| true)[..], &[0, 1]);
+    }
+
+    #[test]
+    fn topology_preserves_nvlink_after_optimizing_the_current_job() {
+        let topology = GpuTopology::discover(5, |i, j| match (i, j) {
+            (0, 1) => NvLink,
+            (2.., _) => SingleSwitch,
+            _ => System,
+        });
+        let all = [0, 1, 2, 3, 4];
+        // Even two local PCIe links cost less to lose than one NVLink.
+        assert_eq!(&topology.select(&all, 1, |_| true)[..], &[2]);
+        // A two-GPU job gets NVLink even if it could reuse shared cards.
+        assert_eq!(&topology.select(&all, 2, |gpu| gpu < 2)[..], &[0, 1]);
+        // Only eligible peers count. GPU 0 is now the unpaired card.
+        assert_eq!(&topology.select(&[0, 2, 3], 1, |_| true)[..], &[0]);
     }
 
     #[test]
@@ -176,12 +290,14 @@ mod tests {
             (3, 5) => Node,
             _ => Unknown,
         });
-        assert_eq!(&partial.select(&candidates, 2)[..], &[3, 5]);
-        assert_eq!(&partial.select(&candidates, 1)[..], &[1]);
-        assert!(partial.select(&candidates, 0).is_empty());
-        assert_eq!(&partial.select(&candidates, 3)[..], &candidates);
+        assert_eq!(&partial.select(&candidates, 2, |_| true)[..], &[3, 5]);
+        assert_eq!(&partial.select(&candidates, 1, |_| true)[..], &[1]);
+        assert!(partial.select(&candidates, 0, |_| true).is_empty());
+        assert_eq!(&partial.select(&candidates, 3, |_| true)[..], &candidates);
         let missing = GpuTopology::discover(6, |_, _| Unknown);
-        assert_eq!(&missing.select(&candidates, 2)[..], &[1, 3]);
+        assert_eq!(&missing.select(&candidates, 2, |_| true)[..], &[1, 3]);
+        assert_eq!(&missing.select(&candidates, 2, |gpu| gpu != 5)[..], &[1, 5]);
+        assert_eq!(&partial.select(&[1, 3, 5, 9], 2, |_| true)[..], &[1, 3]);
     }
 
     #[test]
@@ -192,6 +308,8 @@ mod tests {
             _ => System,
         });
         let all: Vec<_> = (0..32).collect();
-        assert_eq!(&topology.select(&all, 16)[..], &all[16..]);
+        assert_eq!(&topology.select(&all, 16, |_| true)[..], &all[16..]);
+        assert_eq!(&topology.select(&all, 1, |_| true)[..], &[0]);
+        assert_eq!(&topology.select(&all, 1, |gpu| gpu != 29)[..], &[29]);
     }
 }

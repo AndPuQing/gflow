@@ -157,7 +157,11 @@ See also: [Configuration -> GPU Selection](./configuration#gpu-selection).
 
 The default `topology` strategy picks a well-connected set of available GPUs. For example, suppose GPU 0 is busy, GPUs 1 and 2 span NUMA nodes, and GPUs 2 and 3 share a PCIe switch. Then `gbatch -g 2 python train.py` gets GPUs 2 and 3.
 
-At startup, `gflowd` queries NVML for bidirectional NVLink support and, on Linux, PCIe and NUMA distances. After applying device restrictions, reservations, occupancy and memory limits, the scheduler compares all pairs in each group. It minimizes unknown paths first, then cross-NUMA paths, then progressively favors closer PCIe connections and NVLink. Ties, single-GPU requests and missing topology data use the lowest eligible indices. Jobs never wait for a better topology.
+At startup, `gflowd` queries NVML for bidirectional NVLink support and, on Linux, PCIe and NUMA distances. After applying device restrictions, reservations, occupancy and memory limits, the scheduler compares all pairs in each group. It minimizes unknown paths first, then cross-NUMA paths, then progressively favors closer PCIe connections and NVLink. Jobs never wait for a better topology.
+
+When placements are equally good for the current job, the scheduler tries to keep well-connected GPUs together for later jobs. For example, if GPUs 0 and 1 share a NUMA node and GPU 2's only local peer is busy, a single-GPU job takes GPU 2. A two-GPU job can then run on GPUs 0 and 1.
+
+For a tie, including single-GPU requests, `--shared` jobs reuse compatible GPUs with enough free VRAM first. The scheduler then preserves as many links between eligible idle GPUs as possible, starting with NVLink and working down to slower connections. Lower indices break remaining ties. If topology data is unavailable, only the sharing and index preferences apply.
 
 With up to 16 eligible GPUs, the scheduler searches for the best group across all combinations. On larger sets it starts with the closest pair and adds the GPU with the best connections to the group at each step. Topology estimates communication distance. Actual throughput also depends on bandwidth and the training framework.
 

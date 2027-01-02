@@ -78,7 +78,7 @@ gpu_allocation_strategy = "topology" # 默认
 # gpu_allocation_strategy = "random"
 ```
 
-- `topology` 优先为多卡任务选择连接紧密的 GPU 组合，详见 [GPU 管理](./gpu-management)。
+- `topology` 优先保证当前任务的通信质量，条件相同时尽量保留完整的空闲卡组。详见 [GPU 管理](./gpu-management)。
 - `sequential`：按索引顺序分配（优先低编号 GPU）。
 - `random`：每次调度随机化可用 GPU 的选择顺序。
 
