@@ -131,7 +131,7 @@ hyper-util = { version = "0.1", features = ["tokio"] }
 
 # Use mimalloc only on x86_64 to avoid cross-compilation issues
 [target.'cfg(target_arch = "x86_64")'.dependencies]
-mimalloc = { version = "3.0", features = ["v3"] }
+mimalloc = "3.0"
 
 [features]
 default = []
