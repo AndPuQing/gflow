@@ -14,11 +14,10 @@ use gflow::core::{
 };
 use std::{
     collections::HashSet,
-    ffi::OsStr,
+    ffi::{OsStr, OsString},
     fs::{self, File, OpenOptions, TryLockError},
     io,
     os::{
-        fd::{AsFd, OwnedFd},
         linux::net::SocketAddrExt,
         unix::{fs::OpenOptionsExt, net::SocketAddr, process::CommandExt},
     },
@@ -29,10 +28,67 @@ use std::{
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{UnixListener, UnixStream},
-    time::{timeout, Instant},
+    time::{timeout, timeout_at, Instant},
 };
 
 const IDLE: Duration = Duration::from_secs(30);
+const CONTROL_IO_TIMEOUT: Duration = Duration::from_secs(2);
+const OP_WAKE: u8 = b'W';
+const OP_PROBE: u8 = b'P';
+const ACK_OK: u8 = 1;
+const RUNNER_ENV_KEYS: [&str; 4] = [
+    "HOME",
+    "XDG_CONFIG_HOME",
+    "XDG_DATA_HOME",
+    "LD_LIBRARY_PATH",
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ControlOp {
+    Wake,
+    Probe,
+}
+
+enum SessionError {
+    Permanent(String),
+    Transient,
+}
+
+impl From<anyhow::Error> for SessionError {
+    fn from(_: anyhow::Error) -> Self {
+        Self::Transient
+    }
+}
+
+impl From<io::Error> for SessionError {
+    fn from(_: io::Error) -> Self {
+        Self::Transient
+    }
+}
+
+impl From<reqwest::Error> for SessionError {
+    fn from(_: reqwest::Error) -> Self {
+        Self::Transient
+    }
+}
+
+impl From<tokio::time::error::Elapsed> for SessionError {
+    fn from(_: tokio::time::error::Elapsed) -> Self {
+        Self::Transient
+    }
+}
+
+fn classify_status(status: reqwest::StatusCode) -> Option<&'static str> {
+    match status {
+        reqwest::StatusCode::UNAUTHORIZED | reqwest::StatusCode::FORBIDDEN => {
+            Some("access revoked or pending approval")
+        }
+        reqwest::StatusCode::NOT_FOUND => Some("shared queue endpoint not found"),
+        reqwest::StatusCode::CONFLICT => Some("shared queue identity changed"),
+        reqwest::StatusCode::UPGRADE_REQUIRED => Some("shared protocol version mismatch"),
+        _ => None,
+    }
+}
 
 // Reduce accidental disclosure. The queue owner still controls what runs.
 // Match complete components so ML settings like TOKENIZERS_PARALLELISM survive.
@@ -90,12 +146,76 @@ pub(crate) fn submission(mut jobs: Vec<Job>, tmux: bool) -> Result<JobBatch> {
 
 fn socket(queue: Queue) -> String {
     format!(
-        "gflow-runner-{}-{}-{}-{}",
+        "gflow-runner-{}-p2-{}-{}-{}",
         super::VERSION,
         uid(),
         queue.owner,
         queue.id
     )
+}
+
+pub(crate) fn unit_name(queue: Queue) -> String {
+    format!("gflow-runner-{}.service", queue.id.simple())
+}
+
+pub(super) fn systemd_run_available() -> bool {
+    if std::env::var_os("GFLOW_RUNNER_NO_SYSTEMD").is_some() {
+        return false;
+    }
+    let Some(runtime) = std::env::var_os("XDG_RUNTIME_DIR") else {
+        return false;
+    };
+    if !Path::new(&runtime).join("systemd").join("private").exists() {
+        return false;
+    }
+    Command::new("systemd-run")
+        .arg("--version")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+fn collect_runner_env() -> Vec<(OsString, OsString)> {
+    RUNNER_ENV_KEYS
+        .iter()
+        .filter_map(|key| std::env::var_os(key).map(|value| (OsString::from(key), value)))
+        .collect()
+}
+
+fn build_systemd_run_args(
+    queue: Queue,
+    exe: &Path,
+    env_vars: &[(OsString, OsString)],
+) -> Vec<OsString> {
+    let mut args: Vec<OsString> = vec![
+        "--user".into(),
+        "--quiet".into(),
+        "--collect".into(),
+        format!("--unit={}", unit_name(queue)).into(),
+        "-p".into(),
+        "Description=GFlow local runner".into(),
+        "-p".into(),
+        "Restart=on-failure".into(),
+        "-p".into(),
+        "RestartSec=1".into(),
+        "-p".into(),
+        "StartLimitIntervalSec=60".into(),
+        "-p".into(),
+        "StartLimitBurst=10".into(),
+    ];
+    for (key, value) in env_vars {
+        let mut entry = OsString::from("--setenv=");
+        entry.push(key);
+        entry.push("=");
+        entry.push(value);
+        args.push(entry);
+    }
+    args.push("--".into());
+    args.push(exe.as_os_str().to_owned());
+    args.push("_runner".into());
+    args
 }
 
 fn spawn(mut cmd: Command) -> Result<()> {
@@ -119,6 +239,69 @@ fn spawn(mut cmd: Command) -> Result<()> {
     Ok(())
 }
 
+fn spawn_detached(exe: &Path, env_vars: &[(OsString, OsString)]) -> Result<()> {
+    let mut cmd = Command::new(exe);
+    cmd.arg("_runner").stdin(Stdio::null()).env_clear();
+    for (key, value) in env_vars {
+        cmd.env(key, value);
+    }
+    spawn(cmd).context("Cannot start local runner")
+}
+
+async fn spawn_runner(queue: Queue) -> Result<()> {
+    let exe = crate::multicall::multicall_executable()?;
+    let env_vars = collect_runner_env();
+    if systemd_run_available() {
+        let status = Command::new("systemd-run")
+            .args(build_systemd_run_args(queue, &exe, &env_vars))
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        if status.is_ok_and(|s| s.success()) {
+            return Ok(());
+        }
+        // `systemd-run` may fail if the unit is already active/starting or if
+        // the user bus is unreachable. Check once before falling back.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        if matches!(send_control(&socket(queue), OP_PROBE).await, Ok(true)) {
+            return Ok(());
+        }
+    }
+    spawn_detached(&exe, &env_vars)
+}
+
+pub(super) async fn send_control(socket_name: &str, op: u8) -> Result<bool> {
+    let mut stream = match UnixStream::connect(format!("\0{socket_name}")).await {
+        Ok(stream) => stream,
+        Err(e) if e.kind() == io::ErrorKind::ConnectionRefused => return Ok(false),
+        Err(e) => return Err(e.into()),
+    };
+    ensure!(
+        stream.peer_cred()?.uid() == uid(),
+        "Unexpected local runner owner"
+    );
+    if stream.write_u8(op).await.is_err() {
+        return Ok(false);
+    }
+    match timeout(CONTROL_IO_TIMEOUT, stream.read_u8()).await {
+        Ok(Ok(ACK_OK)) => Ok(true),
+        Ok(Ok(_)) => anyhow::bail!("Incompatible local runner"),
+        Ok(Err(e))
+            if matches!(
+                e.kind(),
+                io::ErrorKind::UnexpectedEof
+                    | io::ErrorKind::ConnectionReset
+                    | io::ErrorKind::BrokenPipe
+            ) =>
+        {
+            Ok(false)
+        }
+        Ok(Err(e)) => Err(e.into()),
+        Err(_) => Ok(false),
+    }
+}
+
 /// Only a wake-up travels over the local socket. The queue has already
 /// accepted the batch, so a failed handshake can always be retried.
 pub(crate) async fn wake(queue: Queue) -> Result<()> {
@@ -127,55 +310,50 @@ pub(crate) async fn wake(queue: Queue) -> Result<()> {
 
 async fn connect(queue: Queue) -> Result<()> {
     let name = socket(queue);
-    let address = SocketAddr::from_abstract_name(&name)?;
-    for _ in 0..5 {
-        match UnixStream::connect(format!("\0{name}")).await {
-            Ok(mut stream) => {
-                ensure!(
-                    stream.peer_cred()?.uid() == uid(),
-                    "Unexpected local runner owner"
-                );
-                match stream.read_u8().await {
-                    Ok(1) => return Ok(()),
-                    Ok(_) => anyhow::bail!("Incompatible local runner"),
-                    Err(_) => continue,
-                }
-            }
-            Err(e) if e.kind() == io::ErrorKind::ConnectionRefused => (),
-            Err(e) => return Err(e.into()),
+    if send_control(&name, OP_WAKE).await? {
+        return Ok(());
+    }
+    spawn_runner(queue).await?;
+    let mut retried_spawn = false;
+    let spawn_time = Instant::now();
+    loop {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        if send_control(&name, OP_WAKE).await? {
+            return Ok(());
         }
-        // Linux bind is the startup lock. Only the winner spawns a runner,
-        // passing the already listening socket on fd 0. No stale socket files.
-        match std::os::unix::net::UnixListener::bind_addr(&address) {
-            Ok(listener) => {
-                let mut cmd = Command::new(crate::multicall::multicall_executable()?);
-                cmd.arg("_runner")
-                    .stdin(OwnedFd::from(listener))
-                    .env_clear();
-                for key in [
-                    "HOME",
-                    "XDG_CONFIG_HOME",
-                    "XDG_DATA_HOME",
-                    "LD_LIBRARY_PATH",
-                ] {
-                    if let Some(value) = std::env::var_os(key) {
-                        cmd.env(key, value);
-                    }
-                }
-                spawn(cmd).context("Cannot start local runner")?;
-            }
-            Err(e) if e.kind() == io::ErrorKind::AddrInUse => (),
-            Err(e) => return Err(e.into()),
+        if !retried_spawn && spawn_time.elapsed() >= Duration::from_secs(2) {
+            spawn_runner(queue).await?;
+            retried_spawn = true;
         }
     }
-    anyhow::bail!("Local runner did not start")
 }
 
-async fn accept(listener: &UnixListener) -> Result<()> {
+async fn accept(listener: &UnixListener) -> Result<ControlOp> {
     loop {
         let (mut stream, _) = listener.accept().await?;
-        if stream.peer_cred()?.uid() == uid() && stream.write_u8(1).await.is_ok() {
-            return Ok(());
+        if stream.peer_cred()?.uid() != uid() {
+            continue;
+        }
+        let op = match timeout(CONTROL_IO_TIMEOUT, stream.read_u8()).await {
+            Ok(Ok(OP_WAKE)) => ControlOp::Wake,
+            Ok(Ok(OP_PROBE)) => ControlOp::Probe,
+            _ => continue,
+        };
+        if stream.write_u8(ACK_OK).await.is_ok() {
+            return Ok(op);
+        }
+    }
+}
+
+/// Wait until a `Wake` arrives or `deadline` expires. `Probe` connections are
+/// answered with `ACK_OK` without waking the runner or extending `deadline`.
+async fn wait_for_wake(listener: &UnixListener, deadline: Instant) -> Result<bool> {
+    loop {
+        match timeout_at(deadline, accept(listener)).await {
+            Ok(Ok(ControlOp::Wake)) => return Ok(true),
+            Ok(Ok(ControlOp::Probe)) => continue,
+            Ok(Err(error)) => return Err(error),
+            Err(_) => return Ok(false),
         }
     }
 }
@@ -305,17 +483,21 @@ struct Runner {
 }
 
 impl Runner {
-    async fn connect(&self) -> Result<Channel<reqwest::Upgraded>> {
+    async fn connect(&self) -> std::result::Result<Channel<reqwest::Upgraded>, SessionError> {
         let request = self
             .client
             .post(format!("http://localhost{LEASE}"))
             .header("connection", "upgrade")
             .header("upgrade", PROTOCOL);
-        let response = self.queue.send(request).await?.error_for_status()?;
-        ensure!(
-            response.status() == reqwest::StatusCode::SWITCHING_PROTOCOLS,
-            "Expected an upgraded lease connection"
-        );
+        let response = self.queue.send(request).await?;
+        let status = response.status();
+        if let Some(reason) = classify_status(status) {
+            return Err(SessionError::Permanent(format!("{reason} (HTTP {status})")));
+        }
+        let response = response.error_for_status()?;
+        if response.status() != reqwest::StatusCode::SWITCHING_PROTOCOLS {
+            return Err(SessionError::Transient);
+        }
         Ok(Channel::new(response.upgrade().await?))
     }
 
@@ -359,7 +541,11 @@ impl Runner {
         Ok(changed)
     }
 
-    async fn session(&mut self, watch: &Watch, backoff: &mut Duration) -> Result<()> {
+    async fn session(
+        &mut self,
+        watch: &Watch,
+        backoff: &mut Duration,
+    ) -> std::result::Result<(), SessionError> {
         let mut channel = timeout(GRACE, self.connect()).await??;
         let mut last_response = Instant::now();
         let mut heartbeat = tokio::time::interval_at(last_response + HEARTBEAT, HEARTBEAT);
@@ -388,7 +574,9 @@ impl Runner {
                     }
                 }
                 _ = heartbeat.tick() => {
-                    ensure!(last_response.elapsed() < GRACE, "Scheduler stopped responding");
+                    if last_response.elapsed() >= GRACE {
+                        return Err(SessionError::Transient);
+                    }
                     // Never renew an active lease on a cached liveness claim.
                     // A killed supervisor cannot explicitly unlock its marker.
                     self.refresh()?;
@@ -401,12 +589,13 @@ impl Runner {
 
 pub(crate) async fn run() -> Result<()> {
     let queue = Queue::selected()?.context("No shared queue selected")?;
-    let listener =
-        std::os::unix::net::UnixListener::from(io::stdin().as_fd().try_clone_to_owned()?);
-    ensure!(
-        listener.local_addr()?.as_abstract_name() == Some(socket(queue).as_bytes()),
-        "Unexpected runner socket"
-    );
+    let address = SocketAddr::from_abstract_name(socket(queue))?;
+    // The abstract Linux socket is the single-instance lock. No stale files.
+    let listener = match std::os::unix::net::UnixListener::bind_addr(&address) {
+        Ok(listener) => listener,
+        Err(e) if e.kind() == io::ErrorKind::AddrInUse => return Ok(()),
+        Err(e) => return Err(e.into()),
+    };
     listener.set_nonblocking(true)?;
     let listener = UnixListener::from_std(listener)?;
     let dir = directory(queue)?;
@@ -421,13 +610,20 @@ pub(crate) async fn run() -> Result<()> {
             .build()?,
         reports: Vec::new(),
     };
-    let mut delay = IDLE;
+    // Reconcile immediately on startup so a systemd crash restart recovers
+    // active leases without waiting for a client wake message.
+    let mut delay = Duration::ZERO;
     let mut backoff = Duration::from_millis(100);
     loop {
-        match timeout(delay, accept(&listener)).await {
-            Ok(result) => result?,
-            Err(_) if delay == IDLE => return Ok(()),
-            Err(_) => (),
+        if delay > Duration::ZERO {
+            let woken = wait_for_wake(&listener, Instant::now() + delay).await?;
+            if !woken && delay == IDLE {
+                return Ok(());
+            }
+        }
+        if Queue::selected().ok().flatten() != Some(queue) {
+            eprintln!("gflow _runner stopping: selected queue changed");
+            return Ok(());
         }
         // A submission can race a final empty snapshot. In that case reconnect
         // once before going idle, even if the daemon already closed the stream.
@@ -439,15 +635,24 @@ pub(crate) async fn run() -> Result<()> {
                 tokio::select! {
                     result = &mut session => break result,
                     incoming = accept(&listener) => {
-                        incoming?;
-                        woken = true;
+                        if incoming? == ControlOp::Wake {
+                            woken = true;
+                        }
                     }
                 }
             }
         };
         match result {
-            Ok(()) => delay = if woken { Duration::ZERO } else { IDLE },
-            Err(_) => {
+            Ok(()) => {
+                backoff = Duration::from_millis(100);
+                delay = if woken { Duration::ZERO } else { IDLE };
+            }
+            Err(SessionError::Permanent(reason)) => {
+                // Exit 0 so systemd Restart=on-failure does not loop forever.
+                eprintln!("gflow _runner stopping: {reason}");
+                return Ok(());
+            }
+            Err(SessionError::Transient) => {
                 delay = backoff;
                 backoff = (backoff * 2).min(Duration::from_secs(2));
             }
@@ -500,5 +705,61 @@ mod tests {
         ] {
             assert!(forward_variable(OsStr::new(key)), "{key}");
         }
+    }
+
+    #[test]
+    fn classify_status_separates_permanent_and_transient_errors() {
+        assert!(classify_status(reqwest::StatusCode::UNAUTHORIZED).is_some());
+        assert!(classify_status(reqwest::StatusCode::FORBIDDEN).is_some());
+        assert!(classify_status(reqwest::StatusCode::NOT_FOUND).is_some());
+        assert!(classify_status(reqwest::StatusCode::CONFLICT).is_some());
+        assert!(classify_status(reqwest::StatusCode::UPGRADE_REQUIRED).is_some());
+        assert!(classify_status(reqwest::StatusCode::INTERNAL_SERVER_ERROR).is_none());
+        assert!(classify_status(reqwest::StatusCode::SERVICE_UNAVAILABLE).is_none());
+    }
+
+    #[test]
+    fn build_systemd_run_args_configures_on_failure_restart() {
+        let queue = Queue {
+            owner: 1000,
+            id: uuid::Uuid::nil(),
+        };
+        let env = vec![(OsString::from("HOME"), OsString::from("/home/alice"))];
+        let args: Vec<String> = build_systemd_run_args(queue, Path::new("/usr/bin/gflow"), &env)
+            .into_iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert!(args.contains(&"--user".to_string()));
+        assert!(args.contains(&"--collect".to_string()));
+        assert!(args.contains(&format!("--unit={}", unit_name(queue))));
+        assert!(args.contains(&"Restart=on-failure".to_string()));
+        assert!(args.contains(&"RestartSec=1".to_string()));
+        assert!(args.contains(&"--setenv=HOME=/home/alice".to_string()));
+        assert_eq!(
+            &args[args.len() - 3..],
+            &["--", "/usr/bin/gflow", "_runner"]
+        );
+    }
+
+    #[tokio::test]
+    async fn probe_does_not_wake_idle_wait_while_wake_does() {
+        let name = format!("gflow-runner-test-{}-{}", uid(), uuid::Uuid::new_v4());
+        let address = SocketAddr::from_abstract_name(&name).unwrap();
+        let listener = std::os::unix::net::UnixListener::bind_addr(&address).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let listener = UnixListener::from_std(listener).unwrap();
+
+        let waiter = tokio::spawn(async move {
+            wait_for_wake(&listener, Instant::now() + Duration::from_secs(3)).await
+        });
+
+        // Probe must be ACKed without completing `wait_for_wake`.
+        assert!(send_control(&name, OP_PROBE).await.unwrap());
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!waiter.is_finished());
+
+        // Wake must be ACKed and complete `wait_for_wake` with `true`.
+        assert!(send_control(&name, OP_WAKE).await.unwrap());
+        assert!(waiter.await.unwrap().unwrap());
     }
 }
