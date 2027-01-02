@@ -25,7 +25,8 @@ gflowd start
 ```
 
 ::: tip
-`gflowd start` hosts the daemon via the systemd user service when installed,
+`gflowd start` hosts the daemon via the installed systemd user service when present,
+otherwise via a transient `systemd-run --user` service for automatic crash recovery,
 otherwise as a direct detached process — no need to worry about how.
 :::
 

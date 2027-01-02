@@ -72,8 +72,9 @@ gflowd init [--yes] [--force] [--advanced] [--gpus <indices>] [--host <host>] [-
 
 ### `gflowd start`
 
-个人模式与共享模式启动守护进程时，已安装 systemd user service 则走 systemd，
-否则直接以持 `flock` 锁的独立进程启动（`status`/`down` 仍兼容历史 `gflow_server` tmux 会话）。
+个人模式与共享模式启动守护进程时，已安装 systemd user service 则走持久服务，
+否则在有 `systemd-run --user` 时自动启动瞬态服务（`gflowd-transient.service`，`Restart=on-failure`，不写入自启配置），
+再否则直接以持 `flock` 锁的独立进程启动（`status`/`down` 仍兼容历史 `gflow_server` tmux 会话）。
 
 ```bash
 gflowd start [--share] [--gpus <indices>] [--gpu-allocation-strategy <strategy>] [--gpu-poll-interval-secs <seconds>]
@@ -83,7 +84,7 @@ gflowd start [--share] [--gpus <indices>] [--gpu-allocation-strategy <strategy>]
 
 ### `gflowd reload`
 
-通过 `SIGUSR2` 交接重载守护进程（同时支持个人与共享模式），持久作业 runner 会保留；systemd 托管模式下发送 `SIGUSR2` 退出后再通过 `systemctl --user start` 启动。历史 tmux 托管的守护进程请执行 `gflowd restart` 迁移。
+通过 `SIGUSR2` 交接重载守护进程（同时支持个人与共享模式），持久作业 runner 会保留；持久 systemd 服务发送 `SIGUSR2` 退出后通过 `systemctl --user start` 启动；瞬态 systemd 服务会按最新 CLI 参数重新通过 `systemd-run --user` 拉起。历史 tmux 托管的守护进程请执行 `gflowd restart` 迁移。
 
 ```bash
 gflowd reload [--gpus <indices>] [--gpu-allocation-strategy <strategy>] [--gpu-poll-interval-secs <seconds>]

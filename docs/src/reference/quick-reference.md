@@ -4,7 +4,7 @@
 
 ```bash
 gflowd init
-gflowd start       # systemd user service → direct process (flock)
+gflowd start       # systemd service → transient systemd-run → direct (flock)
 gflowd status
 gflowd stop
 gflowd restart

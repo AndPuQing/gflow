@@ -129,7 +129,8 @@ If the commands work and `gflowd --version` prints a version, the install is com
 
 Job execution no longer requires tmux: the daemon spawns each job as a detached
 child process group and redirects its output to `logs/<job_id>.log`.
-`gflowd start` hosts the daemon via the systemd user service when installed,
+`gflowd start` hosts the daemon via the installed systemd user service if present,
+otherwise automatically as a transient `systemd-run --user` service (`Restart=on-failure`, no persistent unit file written),
 otherwise as a direct detached process backed by an exclusive `flock`.
 Legacy `gflow_server` tmux sessions are still recognized by `status` and `down`.
 

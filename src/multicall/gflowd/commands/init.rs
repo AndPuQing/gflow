@@ -73,7 +73,7 @@ pub async fn handle_init(config_path: &Option<PathBuf>, args: InitArgs) -> anyho
 
         let rendered = render_config_toml(&cfg)?;
         write_config_file(&target_path, &rendered, args.force)?;
-        print_success(&target_path, &cfg, &detected_gpus);
+        print_success(&target_path, &cfg, &detected_gpus, false);
         return Ok(());
     }
 
@@ -302,7 +302,45 @@ pub async fn handle_init(config_path: &Option<PathBuf>, args: InitArgs) -> anyho
     }
 
     write_config_file(&target_path, &rendered, args.force)?;
-    print_success(&target_path, &cfg, &detected_gpus);
+    let mut service_started = false;
+    let can_offer_service = super::systemd::systemd_user_available()
+        && !super::systemd::unit_installed().unwrap_or(false)
+        && {
+            #[cfg(target_os = "linux")]
+            {
+                crate::multicall::shared::Queue::selected()
+                    .ok()
+                    .flatten()
+                    .is_none()
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                true
+            }
+        };
+    if can_offer_service {
+        println!();
+        let install_service = Confirm::with_theme(&theme)
+            .with_prompt(
+                "Install systemd user service for auto-start on login?                  (Otherwise 'gflowd up' uses transient systemd for crash recovery)",
+            )
+            .default(false)
+            .interact()
+            .map_err(map_dialoguer_err)?;
+        if install_service {
+            let service_config = Some(target_path.clone());
+            super::systemd::handle_service(
+                &service_config,
+                clap_verbosity_flag::Verbosity::new(0, 0),
+                super::super::cli::ServiceAction::Install(
+                    super::super::cli::ServiceArgs::default(),
+                ),
+            )
+            .await?;
+            service_started = true;
+        }
+    }
+    print_success(&target_path, &cfg, &detected_gpus, service_started);
     Ok(())
 }
 
@@ -435,7 +473,12 @@ fn write_config_file(path: &Path, content: &str, force: bool) -> anyhow::Result<
     Ok(())
 }
 
-fn print_success(path: &Path, cfg: &gflow::config::Config, detected_gpus: &[DetectedGpu]) {
+fn print_success(
+    path: &Path,
+    cfg: &gflow::config::Config,
+    detected_gpus: &[DetectedGpu],
+    service_started: bool,
+) {
     println!("Configuration saved to: {}", path.display());
     println!();
     println!("Configuration Summary:");
@@ -477,9 +520,14 @@ fn print_success(path: &Path, cfg: &gflow::config::Config, detected_gpus: &[Dete
     }
     println!();
     println!("Next steps:");
-    println!("  1. Start the daemon: gflowd up");
-    println!("  2. Check status: gflowd status");
-    println!("  3. Submit a job: gbatch --gpus 1 script.sh");
+    if service_started {
+        println!("  1. Check status: gflowd status");
+        println!("  2. Submit a job: gbatch --gpus 1 script.sh");
+    } else {
+        println!("  1. Start the daemon: gflowd up");
+        println!("  2. Check status: gflowd status");
+        println!("  3. Submit a job: gbatch --gpus 1 script.sh");
+    }
 }
 
 fn format_indices(indices: &[u32]) -> String {

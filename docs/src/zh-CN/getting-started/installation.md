@@ -129,7 +129,7 @@ gflowd --version
 
 作业执行不再依赖 tmux：daemon 会把每个作业作为独立的子进程组（`setsid`）
 启动，并将输出重定向到 `logs/<job_id>.log`。`gflowd start` 在已安装
-systemd user service 时走 systemd，否则直接以独立后台进程托管 daemon（通过 `flock` 互斥），不再新建 tmux 会话托管 daemon（`status`/`down` 仍兼容历史 `gflow_server` 会话）。
+systemd user service 时走持久 systemd 服务，否则在有 `systemd-run --user` 时自动以瞬态服务（`gflowd-transient.service`，`Restart=on-failure`，不写入自启文件）托管，再否则直接以独立后台进程托管（`flock` 互斥）；`status`/`down` 仍兼容历史 `gflow_server` 会话。
 
 ```bash
 # 可选：生成默认配置

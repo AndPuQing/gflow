@@ -66,7 +66,7 @@ gflowd stop
 
 On Linux with a systemd user manager, `gflowd service install` enables
 auto-start on login and automatic crash recovery. `gflowd status` always shows
-how the daemon is hosted (systemd user service or direct process).
+how the daemon is hosted (installed systemd service, transient `systemd-run` service, or direct process).
 
 ## MCP
 

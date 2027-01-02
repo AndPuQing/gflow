@@ -9,6 +9,10 @@ pub async fn handle_down() -> Result<()> {
         return Ok(());
     }
 
+    if super::systemd::active_transient().unwrap_or(false) {
+        return stop_transient().await;
+    }
+
     if super::lifecycle::direct_daemon_pid().is_some() {
         return stop_direct().await;
     }
@@ -19,6 +23,19 @@ pub async fn handle_down() -> Result<()> {
     }
 
     println!("gflowd is not running.");
+    Ok(())
+}
+
+pub(super) async fn stop_transient() -> Result<()> {
+    super::systemd::stop_transient()?;
+    for _ in 0..50 {
+        if !super::lifecycle::daemon_lock_held() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    super::lifecycle::remove_daemon_lock();
+    println!("gflowd stopped.");
     Ok(())
 }
 

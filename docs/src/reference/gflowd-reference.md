@@ -72,9 +72,9 @@ Options:
 
 ### `gflowd start`
 
-Both personal and shared modes use the systemd user service if installed,
-otherwise a direct detached process holding an exclusive `flock` on
-`gflowd.lock`. Legacy `gflow_server` tmux sessions are still recognized by
+Both personal and shared modes use the installed systemd user service if present,
+otherwise automatically start a transient `systemd-run --user` service (`gflowd-transient.service`, `Restart=on-failure`, no files written to `~/.config/systemd/user/`),
+otherwise fall back to a direct detached process holding an exclusive `flock` on `gflowd.lock`. Legacy `gflow_server` tmux sessions are still recognized by
 `gflowd status` and `gflowd down`.
 
 ```bash
@@ -85,7 +85,7 @@ gflowd start [--share] [--gpus <indices>] [--gpu-allocation-strategy <strategy>]
 
 ### `gflowd reload`
 
-Reload the daemon (personal or shared) via `SIGUSR2` handoff so durable job runners survive; systemd-managed daemons are stopped via `SIGUSR2` and restarted via `systemctl --user start`. Legacy tmux-hosted daemons should run `gflowd restart` to migrate.
+Reload the daemon (personal or shared) via `SIGUSR2` handoff so durable job runners survive. Installed systemd services restart via `systemctl --user start`; transient systemd units are relaunched via `systemd-run --user` with the latest CLI overrides. Legacy tmux-hosted daemons should run `gflowd restart` to migrate.
 
 ```bash
 gflowd reload [--gpus <indices>] [--gpu-allocation-strategy <strategy>] [--gpu-poll-interval-secs <seconds>]

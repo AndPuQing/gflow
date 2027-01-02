@@ -22,6 +22,7 @@ fn check_personal() -> Result<()> {
     );
     ensure!(
         !super::systemd::active_managed().unwrap_or(false)
+            && !super::systemd::active_transient().unwrap_or(false)
             && lifecycle::direct_daemon_pid().is_none()
             && !super::host::legacy_tmux_running(),
         "A personal daemon is running. Stop it first with 'gflowd down'."
@@ -116,7 +117,8 @@ pub(super) fn leave() -> Result<()> {
         ensure!(
             queue.owner != shared::uid()
                 || (!lifecycle::daemon_lock_held()
-                    && !super::systemd::active_managed().unwrap_or(false)),
+                    && !super::systemd::active_managed().unwrap_or(false)
+                    && !super::systemd::active_transient().unwrap_or(false)),
             "Stop your shared daemon with 'gflowd down' before leaving"
         );
         Queue::leave()?;
@@ -172,8 +174,10 @@ pub(super) async fn start(options: &DaemonStartOptions<'_>) -> Result<()> {
             println!("Starting shared queue via systemd user service...");
             super::systemd::start()?;
         }
-    } else if lifecycle::direct_daemon_pid().is_none() {
-        super::up::start_daemon_direct(options, true)?;
+    } else if !super::systemd::active_transient().unwrap_or(false)
+        && lifecycle::direct_daemon_pid().is_none()
+    {
+        super::up::start_daemon_auto(options, true)?;
     }
     for _ in 0..50 {
         if client.is_ready().await.unwrap_or(false) {
@@ -228,6 +232,10 @@ pub(super) async fn stop() -> Result<()> {
     if super::systemd::active_managed().unwrap_or(false) {
         super::systemd::stop().context("Cannot stop shared scheduler")?;
         println!("gflowd stopped.");
+    } else if super::systemd::active_transient().unwrap_or(false) {
+        super::down::stop_transient()
+            .await
+            .context("Cannot stop shared scheduler")?;
     } else if lifecycle::direct_daemon_pid().is_some() {
         super::down::stop_direct()
             .await

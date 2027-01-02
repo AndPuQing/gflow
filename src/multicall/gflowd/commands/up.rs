@@ -49,8 +49,31 @@ pub async fn handle_up(
         super::DaemonStartOptions::from_overrides(config_path, &daemon_overrides, verbosity);
     super::validate_daemon_startup_config(config_path, &start_options)?;
 
-    start_daemon_direct(&start_options, false)?;
+    start_daemon_auto(&start_options, false)?;
     Ok(())
+}
+
+/// Start `gflowd` via a transient systemd user service when `systemd-run --user`
+/// is available (automatic crash recovery without writing a persistent unit
+/// file), falling back to a detached direct process otherwise.
+pub(super) fn start_daemon_auto(
+    options: &super::DaemonStartOptions<'_>,
+    shared: bool,
+) -> Result<u32> {
+    if super::systemd::systemd_run_available() {
+        match super::systemd::start_transient(options, shared) {
+            Ok(pid) => return Ok(pid),
+            Err(err) => {
+                if super::lifecycle::direct_daemon_pid().is_some() {
+                    return Err(err);
+                }
+                eprintln!(
+                    "Note: transient systemd launch unavailable ({err:#});                      falling back to direct process."
+                );
+            }
+        }
+    }
+    start_daemon_direct(options, shared)
 }
 
 /// Host the daemon as a detached process. The daemon itself takes an exclusive
@@ -140,7 +163,10 @@ enum ExistingDaemonState {
 async fn existing_daemon_state(
     config_path: &Option<std::path::PathBuf>,
 ) -> Result<ExistingDaemonState> {
-    if super::lifecycle::direct_daemon_pid().is_some() || super::host::legacy_tmux_running() {
+    if super::systemd::active_transient().unwrap_or(false)
+        || super::lifecycle::direct_daemon_pid().is_some()
+        || super::host::legacy_tmux_running()
+    {
         let client = gflow::create_client_or_default(config_path)?;
         return Ok(match client.get_health().await {
             Ok(status) if status.is_success() => ExistingDaemonState::Healthy,

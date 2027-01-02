@@ -81,6 +81,37 @@ pub async fn handle_reload(
         return Ok(());
     }
 
+    if super::systemd::active_transient().unwrap_or(false) {
+        println!("Preparing old daemon for reload...");
+        super::systemd::kill_transient_sigusr2()?;
+        let mut exited = false;
+        for _ in 0..50 {
+            if !super::systemd::active_transient().unwrap_or(false)
+                && !super::lifecycle::daemon_lock_held()
+            {
+                exited = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        if !exited {
+            bail!(
+                "Old gflowd transient instance did not exit within 5s after SIGUSR2;                  refusing to start a replacement."
+            );
+        }
+        println!("Starting new daemon instance...");
+        let new_pid = super::up::start_daemon_auto(&start_options, shared)?;
+        println!("Verifying new daemon...");
+        if !wait_for_ready(&client, shared, Some(new_pid)).await {
+            tracing::warn!(
+                "Could not confirm new daemon (PID {}) responsiveness within 10s",
+                new_pid
+            );
+        }
+        println!("gflowd reloaded successfully.");
+        return Ok(());
+    }
+
     if let Some(old_pid) = super::lifecycle::direct_daemon_pid() {
         if !super::lifecycle::verify_before_signal(old_pid) {
             super::lifecycle::remove_daemon_lock();

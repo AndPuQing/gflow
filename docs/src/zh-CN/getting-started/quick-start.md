@@ -25,7 +25,7 @@ gflowd start
 ```
 
 ::: tip
-`gflowd start` 会按 systemd user service（已安装时）→ 直接进程（`flock`）的顺序
+`gflowd start` 会按 已安装 systemd service → 瞬态 `systemd-run --user` 服务（自动崩溃拉起）→ 直接进程（`flock`）的顺序
 自动选择托管方式，无需关心 daemon 由谁托管。
 :::
 

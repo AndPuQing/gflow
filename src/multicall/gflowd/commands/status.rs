@@ -47,6 +47,18 @@ pub async fn handle_status(config_path: &Option<std::path::PathBuf>) -> Result<(
                         "Hosting: systemd user service ({}), local GPU leases.",
                         super::systemd::SYSTEMD_UNIT
                     );
+                } else if is_owner && super::systemd::active_transient().unwrap_or(false) {
+                    if let Some(pid) = super::lifecycle::direct_daemon_pid() {
+                        println!(
+                            "Hosting: systemd transient service ({}, PID {pid}), local GPU leases.",
+                            super::systemd::SYSTEMD_TRANSIENT_UNIT
+                        );
+                    } else {
+                        println!(
+                            "Hosting: systemd transient service ({}), local GPU leases.",
+                            super::systemd::SYSTEMD_TRANSIENT_UNIT
+                        );
+                    }
                 } else if is_owner {
                     if let Some(pid) = super::lifecycle::direct_daemon_pid() {
                         println!("Hosting: direct process (PID {pid}), local GPU leases.");
@@ -137,7 +149,36 @@ pub async fn handle_status(config_path: &Option<std::path::PathBuf>) -> Result<(
         return Ok(());
     }
 
-    // Direct (flock/pidfile) mode first.
+    if super::systemd::active_transient().unwrap_or(false) {
+        match client.get_health().await {
+            Ok(health) if health.is_success() => {
+                println!("Status: Running");
+                if let Some(pid) = super::lifecycle::direct_daemon_pid() {
+                    println!(
+                        "Hosting: systemd transient service ({}, PID {pid}).",
+                        super::systemd::SYSTEMD_TRANSIENT_UNIT
+                    );
+                } else {
+                    println!(
+                        "Hosting: systemd transient service ({}).",
+                        super::systemd::SYSTEMD_TRANSIENT_UNIT
+                    );
+                }
+                print_daemon_summary(&fetch_summary(&client).await);
+            }
+            Ok(_) => {
+                println!("Status: Unhealthy");
+                eprintln!("The gflowd daemon responded to the health check but is not healthy.");
+            }
+            Err(e) => {
+                println!("Status: Not Running");
+                eprintln!("Failed to connect to gflowd daemon: {e}");
+            }
+        }
+        return Ok(());
+    }
+
+    // Direct (flock/pidfile) mode.
     if let Some(pid) = super::lifecycle::direct_daemon_pid() {
         match client.get_health().await {
             Ok(health) if health.is_success() => {
