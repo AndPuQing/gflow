@@ -42,8 +42,8 @@ fn escalate_group(
                 signal,
                 "Job process group still alive after stop request, sending signal"
             );
-            unsafe {
-                libc::kill(-pgid, signal);
+            if let Some(group) = gflow::platform::process::ProcessGroupId::new(pgid) {
+                let _ = gflow::platform::process::signal_group(group, signal);
             }
         }
         if let Some(wake) = wake {

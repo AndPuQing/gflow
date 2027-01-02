@@ -36,9 +36,7 @@ pub(super) async fn stop_direct() -> Result<()> {
             println!("gflowd is not running (stale lock cleaned up).");
             return Ok(());
         }
-        unsafe {
-            libc::kill(pid as libc::pid_t, libc::SIGTERM);
-        }
+        let _ = gflow::platform::process::signal_pid(pid as i32, libc::SIGTERM);
         // Wait for graceful shutdown (the daemon kills managed jobs and
         // saves state), then escalate to SIGKILL if needed.
         let mut exited = false;
@@ -54,9 +52,7 @@ pub(super) async fn stop_direct() -> Result<()> {
                 "gflowd (PID {}) did not exit within 5s, sending SIGKILL",
                 pid
             );
-            unsafe {
-                libc::kill(pid as libc::pid_t, libc::SIGKILL);
-            }
+            let _ = gflow::platform::process::signal_pid(pid as i32, libc::SIGKILL);
         }
         super::lifecycle::remove_daemon_lock();
         println!("gflowd stopped.");

@@ -25,9 +25,7 @@ pub async fn handle_reload(
     // durable job runners alive while it flushes and exits.
     println!("Preparing old daemon for reload...");
     tracing::info!("Signaling old daemon (PID {}) to save state and exit", pid);
-    unsafe {
-        libc::kill(pid as libc::pid_t, libc::SIGUSR2);
-    }
+    let _ = gflow::platform::process::signal_pid(pid as i32, libc::SIGUSR2);
 
     let mut exited = false;
     for i in 0..30 {
@@ -278,7 +276,7 @@ fn is_process_descendant_of(pid: u32, ancestor_pid: u32) -> bool {
 }
 
 fn is_process_running(pid: u32) -> bool {
-    unsafe { libc::kill(pid as libc::pid_t, 0) == 0 }
+    gflow::platform::process::pid_exists(pid as i32)
 }
 
 async fn wait_for_new_daemon_pid(session_name: &str, old_pid: u32) -> Result<u32> {
@@ -338,7 +336,7 @@ fn tmux_pane_pid_and_current_command(session_name: &str) -> Result<(u32, String)
 }
 
 fn pgrep_gflowd_pids() -> Result<Vec<u32>> {
-    let uid = unsafe { libc::getuid() }.to_string();
+    let uid = gflow::platform::process::current_uid().to_string();
 
     // Historically the daemon process name was `gflowd`, but `gflowd` is now a
     // multicall wrapper that `exec()`s the sibling `gflow` binary. That means

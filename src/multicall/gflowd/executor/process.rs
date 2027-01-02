@@ -67,13 +67,12 @@ impl ProcessExecutor {
     }
 
     fn is_alive(pid: i32) -> bool {
-        let rc = unsafe { libc::kill(pid, 0) };
-        rc == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+        gflow::platform::process::pid_exists(pid)
     }
 
     pub(super) fn group_is_alive(pgid: i32) -> bool {
-        let rc = unsafe { libc::kill(-pgid, 0) };
-        rc == 0 || std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
+        gflow::platform::process::ProcessGroupId::new(pgid)
+            .is_some_and(gflow::platform::process::process_group_exists)
     }
 
     fn process_start_time(pid: i32) -> Option<u64> {
@@ -91,7 +90,9 @@ impl ProcessExecutor {
             return false;
         }
 
-        let current_pgid = unsafe { libc::getpgid(metadata.pid) };
+        let current_pgid = gflow::platform::process::pgid_of(metadata.pid)
+            .map(|p| p.get())
+            .unwrap_or(-1);
         if current_pgid != metadata.pgid {
             return false;
         }
@@ -358,12 +359,7 @@ fn locate_conda_root_impl(path_sep: &str) -> Option<PathBuf> {
 
 #[cfg(unix)]
 fn detach_with_setsid() -> Result<(), std::io::Error> {
-    // SAFETY: setsid() is async-signal-safe and runs in the freshly forked
-    // single-threaded child before exec.
-    if unsafe { libc::setsid() } == -1 {
-        return Err(std::io::Error::last_os_error());
-    }
-    Ok(())
+    gflow::platform::process::detach_session()
 }
 
 impl Executor for ProcessExecutor {
@@ -433,6 +429,8 @@ impl Executor for ProcessExecutor {
         #[cfg(unix)]
         {
             use std::os::unix::process::CommandExt;
+            // SAFETY: `detach_with_setsid` only calls async-signal-safe `setsid()`
+            // in the freshly forked single-threaded child before exec.
             unsafe {
                 command.pre_exec(detach_with_setsid);
             }
@@ -456,8 +454,8 @@ impl Executor for ProcessExecutor {
         };
 
         if let Err(error) = Self::write_json_atomic(&metadata_path, &metadata) {
-            unsafe {
-                libc::kill(-pgid, libc::SIGKILL);
+            if let Some(group) = gflow::platform::process::ProcessGroupId::new(pgid) {
+                let _ = gflow::platform::process::signal_group(group, libc::SIGKILL);
             }
             let _ = child.wait();
             return Err(error).context("Failed to persist runner metadata");
@@ -547,9 +545,10 @@ impl Executor for ProcessExecutor {
 
         // SIGTERM to the whole process group, then escalate to SIGKILL after a
         // grace period in the background (never blocks the scheduler).
-        let rc = unsafe { libc::kill(-pgid, libc::SIGTERM) };
-        if rc != 0 {
-            let err = std::io::Error::last_os_error();
+        let Some(group) = gflow::platform::process::ProcessGroupId::new(pgid) else {
+            return Ok(None);
+        };
+        if let Err(err) = gflow::platform::process::signal_group(group, libc::SIGTERM) {
             if err.raw_os_error() == Some(libc::ESRCH) {
                 return Ok(None);
             }
@@ -602,9 +601,9 @@ impl Executor for ProcessExecutor {
         }
 
         tracing::info!(processes = groups.len(), "Terminating managed job runners");
-        for pgid in groups.keys() {
-            unsafe {
-                libc::kill(-*pgid, libc::SIGTERM);
+        for &pgid in groups.keys() {
+            if let Some(group) = gflow::platform::process::ProcessGroupId::new(pgid) {
+                let _ = gflow::platform::process::signal_group(group, libc::SIGTERM);
             }
         }
 
@@ -618,8 +617,8 @@ impl Executor for ProcessExecutor {
 
         for (pgid, pid) in groups {
             tracing::warn!(pid, pgid, "Process group survived SIGTERM, sending SIGKILL");
-            unsafe {
-                libc::kill(-pgid, libc::SIGKILL);
+            if let Some(group) = gflow::platform::process::ProcessGroupId::new(pgid) {
+                let _ = gflow::platform::process::signal_group(group, libc::SIGKILL);
             }
         }
     }

@@ -245,9 +245,9 @@ pub(crate) fn try_foreground_job_pgid(name: &str) -> anyhow::Result<Option<i32>>
     let pgid: i32 = std::str::from_utf8(&output.stdout)?.trim().parse()?;
 
     // Never give the pane shell's group or our own group.
-    let own_pgid = unsafe { libc::getpgrp() };
+    let own_pgid = crate::platform::process::current_pgid().map(|p| p.get());
     anyhow::ensure!(
-        pgid > 1 && pgid != own_pgid,
+        crate::platform::process::ProcessGroupId::new(pgid).is_some() && Some(pgid) != own_pgid,
         "Invalid foreground group for {name}"
     );
     Ok((pgid != pane_pid).then_some(pgid))

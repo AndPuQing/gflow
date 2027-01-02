@@ -65,7 +65,9 @@ pub async fn run(argv: Vec<OsString>) -> anyhow::Result<()> {
                 let pid = std::process::id() as u32;
                 let identity = commands::lifecycle::DaemonIdentity {
                     pid,
-                    pgid: unsafe { libc::getpgid(pid as libc::pid_t) },
+                    pgid: gflow::platform::process::pgid_of(pid as i32)
+                        .map(|p| p.get())
+                        .unwrap_or(-1),
                     start_time: commands::lifecycle::process_start_time(pid),
                 };
                 commands::lifecycle::write_daemon_identity(&mut file, &identity)?;

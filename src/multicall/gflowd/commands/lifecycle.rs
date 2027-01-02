@@ -21,7 +21,6 @@
 
 use std::fs::File;
 use std::io::{Seek, SeekFrom, Write};
-use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
@@ -63,15 +62,13 @@ fn try_acquire_lock_at(path: &Path) -> Result<Option<File>> {
         .write(true)
         .open(path)
         .with_context(|| format!("failed to open lock file {}", path.display()))?;
-    let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
-    if rc == 0 {
-        return Ok(Some(file));
+    if gflow::platform::process::try_flock_exclusive(&file)
+        .with_context(|| format!("failed to lock {}", path.display()))?
+    {
+        Ok(Some(file))
+    } else {
+        Ok(None)
     }
-    let err = std::io::Error::last_os_error();
-    if err.raw_os_error() == Some(libc::EWOULDBLOCK) {
-        return Ok(None);
-    }
-    Err(err).with_context(|| format!("failed to lock {}", path.display()))
 }
 
 /// Acquire the daemon lock. See [`try_acquire_lock_at`].
@@ -125,8 +122,7 @@ pub fn write_daemon_identity(file: &mut File, identity: &DaemonIdentity) -> Resu
 /// True when the process at `pid` is alive (signal 0 succeeds, or is denied
 /// because we lack permission — which still means the process exists).
 pub fn process_alive(pid: u32) -> bool {
-    let rc = unsafe { libc::kill(pid as libc::pid_t, 0) };
-    rc == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+    gflow::platform::process::pid_exists(pid as i32)
 }
 
 /// Linux `/proc/<pid>/stat` start time (field 22). `None` off-Linux or when
@@ -148,7 +144,9 @@ pub fn process_identity_matches(identity: &DaemonIdentity) -> bool {
     if !process_alive(identity.pid) {
         return false;
     }
-    let current_pgid = unsafe { libc::getpgid(identity.pid as libc::pid_t) };
+    let current_pgid = gflow::platform::process::pgid_of(identity.pid as i32)
+        .map(|p| p.get())
+        .unwrap_or(-1);
     if current_pgid != identity.pgid {
         return false;
     }
@@ -282,7 +280,9 @@ mod tests {
         // A self-identity (our own process) must match.
         let self_id = DaemonIdentity {
             pid: std::process::id(),
-            pgid: unsafe { libc::getpgid(std::process::id() as libc::pid_t) },
+            pgid: gflow::platform::process::pgid_of(std::process::id() as i32)
+                .map(|p| p.get())
+                .unwrap_or(-1),
             start_time: process_start_time(std::process::id()),
         };
         assert!(process_identity_matches(&self_id));

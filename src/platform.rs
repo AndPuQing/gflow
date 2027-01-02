@@ -1,3 +1,6 @@
+#[cfg(unix)]
+pub mod process;
+
 use std::env;
 
 pub fn get_current_username() -> String {

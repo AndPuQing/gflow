@@ -105,15 +105,10 @@ pub(super) fn start_daemon_direct(
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
-        // SAFETY: setsid() is async-signal-safe and runs in the freshly
-        // forked single-threaded child before exec.
+        // SAFETY: `detach_session` only calls async-signal-safe `setsid()`
+        // in the freshly forked single-threaded child before exec.
         unsafe {
-            command.pre_exec(|| {
-                if libc::setsid() == -1 {
-                    return Err(std::io::Error::last_os_error());
-                }
-                Ok(())
-            });
+            command.pre_exec(gflow::platform::process::detach_session);
         }
     }
 
