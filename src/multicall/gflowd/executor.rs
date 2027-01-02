@@ -108,7 +108,6 @@ impl ProcessExecutor {
         let parent = path
             .parent()
             .ok_or_else(|| anyhow::anyhow!("JSON path has no parent: {}", path.display()))?;
-        fs::create_dir_all(parent)?;
         let tmp_path = parent.join(format!(
             ".{}.tmp.{}",
             path.file_name()
@@ -375,6 +374,13 @@ impl Executor for ProcessExecutor {
     }
 
     fn execute(&self, job: &Job) -> Result<()> {
+        // A fast payload can publish its result before the parent writes
+        // the PID metadata. Both files need their directory at spawn time.
+        let runner_dir = gflow::paths::get_runner_dir()?;
+        fs::create_dir_all(&runner_dir).with_context(|| {
+            format!("Failed to create runner directory {}", runner_dir.display())
+        })?;
+        let metadata_path = gflow::paths::get_runner_metadata_path(job.id)?;
         let result_path = gflow::paths::get_runner_result_path(job.id)?;
         let log_path = gflow::paths::prepare_log_file_path(job.id)?;
         if let Some(parent) = log_path.parent() {
@@ -451,9 +457,7 @@ impl Executor for ProcessExecutor {
             result_path,
         };
 
-        if let Err(error) =
-            Self::write_json_atomic(&gflow::paths::get_runner_metadata_path(job.id)?, &metadata)
-        {
+        if let Err(error) = Self::write_json_atomic(&metadata_path, &metadata) {
             unsafe {
                 libc::kill(-pgid, libc::SIGKILL);
             }
@@ -1324,6 +1328,21 @@ mod tests {
             assert!(!executor.is_running(9101, None));
             assert!(!executor.is_running(9102, None));
         })
+    }
+
+    #[test]
+    fn unavailable_runner_directory_prevents_launch_before_log_rotation() {
+        with_isolated_data_dir(|| {
+            let job = job_with_command(9203, "true");
+            let log = gflow::paths::get_log_file_path(job.id).unwrap();
+            fs::create_dir_all(log.parent().unwrap()).unwrap();
+            fs::write(&log, "prior attempt").unwrap();
+            fs::write(gflow::paths::get_runner_dir().unwrap(), "not a directory").unwrap();
+
+            let executor = ProcessExecutor::new();
+            assert!(executor.execute(&job).is_err());
+            assert_eq!(fs::read_to_string(log).unwrap(), "prior attempt");
+        });
     }
 
     #[test]
