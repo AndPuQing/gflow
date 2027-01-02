@@ -238,17 +238,6 @@ pub(in crate::multicall::gflowd::server) async fn create_job(
         .event_bus
         .publish(SchedulerEvent::JobSubmitted { job_id });
 
-    // Record metrics
-    #[cfg(feature = "metrics")]
-    {
-        let state = server_state.scheduler.read().await;
-        if let Some(job) = state.get_job(job_id) {
-            gflow::metrics::JOB_SUBMISSIONS
-                .with_label_values(&[&job.submitted_by])
-                .inc();
-        }
-    }
-
     tracing::info!(job_id = job_id, run_name = %run_name, "Job created");
 
     (
@@ -381,14 +370,6 @@ pub(in crate::multicall::gflowd::server) async fn create_jobs_batch(
             .publish(SchedulerEvent::JobSubmitted { job_id: *job_id });
     }
 
-    // Record metrics
-    #[cfg(feature = "metrics")]
-    for (_, _, submitted_by) in &results {
-        gflow::metrics::JOB_SUBMISSIONS
-            .with_label_values(&[submitted_by])
-            .inc();
-    }
-
     tracing::info!(count = results.len(), "Batch jobs created");
 
     let response: Vec<_> = results
@@ -447,13 +428,6 @@ pub(in crate::multicall::gflowd::server) async fn finish_job(
     }
     tracing::info!(job_id = id, "Finishing job");
 
-    // Get job info before finishing (for metrics and events)
-    #[cfg(feature = "metrics")]
-    let user = {
-        let state = server_state.scheduler.read().await;
-        state.get_job(id).map(|j| j.submitted_by.clone())
-    };
-
     let (success, gpu_ids, memory_mb) = {
         let mut state = server_state.scheduler.write().await;
         let job_info = state
@@ -479,16 +453,6 @@ pub(in crate::multicall::gflowd::server) async fn finish_job(
             });
     }
 
-    // Record metrics only on successful transition
-    #[cfg(feature = "metrics")]
-    if success {
-        if let Some(submitted_by) = user {
-            gflow::metrics::JOB_FINISHED
-                .with_label_values(&[&submitted_by])
-                .inc();
-        }
-    }
-
     if success {
         (StatusCode::OK, Json(())).into_response()
     } else {
@@ -505,13 +469,6 @@ pub(in crate::multicall::gflowd::server) async fn fail_job(
         return resp;
     }
     tracing::info!(job_id = id, "Failing job");
-
-    // Get user and job info before failing (for metrics and events)
-    #[cfg(feature = "metrics")]
-    let user = {
-        let state = server_state.scheduler.read().await;
-        state.get_job(id).map(|j| j.submitted_by.clone())
-    };
 
     let (_success, gpu_ids, memory_mb) = {
         let state = server_state.scheduler.read().await;
@@ -538,13 +495,6 @@ pub(in crate::multicall::gflowd::server) async fn fail_job(
                 memory_mb,
             });
 
-        #[cfg(feature = "metrics")]
-        if let Some(submitted_by) = user {
-            gflow::metrics::JOB_FAILED
-                .with_label_values(&[&submitted_by])
-                .inc();
-        }
-
         (StatusCode::OK, Json(())).into_response()
     } else {
         (StatusCode::NOT_FOUND, Json(())).into_response()
@@ -560,13 +510,6 @@ pub(in crate::multicall::gflowd::server) async fn cancel_job(
         return resp;
     }
     tracing::info!(job_id = id, "Cancelling job");
-
-    // Get user and job info before cancelling (for metrics and events)
-    #[cfg(feature = "metrics")]
-    let user = {
-        let state = server_state.scheduler.read().await;
-        state.get_job(id).map(|j| j.submitted_by.clone())
-    };
 
     let (_success, gpu_ids, memory_mb) = {
         let state = server_state.scheduler.read().await;
@@ -601,16 +544,6 @@ pub(in crate::multicall::gflowd::server) async fn cancel_job(
                 gpu_ids,
                 memory_mb,
             });
-    }
-
-    // Record metrics only on successful transition
-    #[cfg(feature = "metrics")]
-    if result {
-        if let Some(submitted_by) = user {
-            gflow::metrics::JOB_CANCELLED
-                .with_label_values(&[&submitted_by])
-                .inc();
-        }
     }
 
     if result {

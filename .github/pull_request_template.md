@@ -23,7 +23,7 @@ Describe what you ran to verify the change.
 # Examples
 cargo test --workspace
 cargo fmt --check
-cargo clippy --all-targets --all-features
+cargo clippy --all-targets
 ```
 
 ## Checklist

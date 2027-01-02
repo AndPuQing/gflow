@@ -536,36 +536,6 @@ pub(super) async fn timeout_monitor_task(state: SharedState, event_bus: Arc<Even
     }
 }
 
-/// Metrics updater task - updates metrics every 5s
-#[cfg(feature = "metrics")]
-pub(super) async fn metrics_updater_task(state: SharedState) {
-    // Shared queues expose no HTTP metrics endpoint.
-    if state.read().await.is_shared() {
-        return;
-    }
-    let mut interval = tokio::time::interval(Duration::from_secs(5));
-
-    loop {
-        interval.tick().await;
-
-        let state_guard = state.read().await;
-
-        // Update job state metrics
-        gflow::metrics::update_job_state_metrics_runtimes(state_guard.job_runtimes());
-
-        // Update GPU metrics
-        let info = state_guard.info();
-        let available_gpus = info.gpus.iter().filter(|g| g.available).count();
-        let total_gpus = info.gpus.len();
-        gflow::metrics::update_resource_metrics(
-            available_gpus,
-            total_gpus,
-            state_guard.available_memory_mb(),
-            state_guard.total_memory_mb(),
-        );
-    }
-}
-
 /// Reservation monitor task - uses precise timers for status transitions
 pub(super) async fn reservation_monitor_task(
     state: SharedState,

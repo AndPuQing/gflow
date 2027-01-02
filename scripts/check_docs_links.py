@@ -88,6 +88,10 @@ def collect_heading_slugs(markdown: str) -> set[str]:
     for _hashes, title in HEADING_RE.findall(markdown):
         # Strip trailing hashes: "Title ###"
         title = re.sub(r"\s#+\s*$", "", title).strip()
+        explicit = re.search(r"\s*\{#([^{}\s]+)\}\s*$", title)
+        if explicit:
+            slugs.add(explicit.group(1).strip().lower())
+            title = title[: explicit.start()].strip()
         base = github_slugify(title)
         if not base:
             continue

@@ -14,7 +14,7 @@ on:
             baseline_name:
                 description: Criterion baseline name and artifact suffix
                 required: true
-                default: ubuntu-24.04-stable
+                default: ubuntu-26.04-stable
                 type: string
     schedule:
         - cron: "0 6 * * 1"
@@ -47,7 +47,7 @@ jobs:
 
                   baseline_name="${{ inputs.baseline_name }}"
                   if [ -z "${baseline_name}" ]; then
-                      baseline_name="ubuntu-24.04-stable"
+                      baseline_name="ubuntu-26.04-stable"
                   fi
 
                   echo "requested_mode=${requested_mode}" >> "${GITHUB_OUTPUT}"

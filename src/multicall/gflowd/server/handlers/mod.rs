@@ -10,7 +10,6 @@ pub(super) use jobs::{
     release_job, resolve_dependency, set_group_max_concurrency, update_job,
 };
 pub(super) use logs::{get_job_log, get_job_log_content};
-pub(super) use metrics::get_metrics;
 pub(super) use quotas::{delete_quota, list_quotas, set_quota};
 pub(super) use reservations::{
     cancel_reservation, create_reservation, get_reservation, list_reservations,
@@ -23,7 +22,6 @@ mod events;
 mod gpus;
 mod jobs;
 mod logs;
-mod metrics;
 mod quotas;
 mod reservations;
 mod stats;

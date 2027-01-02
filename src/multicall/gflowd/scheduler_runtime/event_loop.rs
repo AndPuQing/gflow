@@ -84,12 +84,6 @@ pub async fn run_event_driven(
             )
             .instrument(tracing::info_span!("reservation_monitor_task")),
         ),
-        // Metrics updater - updates metrics every 5s
-        #[cfg(feature = "metrics")]
-        tokio::spawn(
-            super::monitors::metrics_updater_task(Arc::clone(&shared_state))
-                .instrument(tracing::info_span!("metrics_updater_task")),
-        ),
     ];
 
     if let Some(window) = shared_state.read().await.off_hours {
@@ -230,9 +224,6 @@ pub(super) async fn trigger_scheduling(
     }
     let scheduling_span = tracing::info_span!("trigger_scheduling");
     let _entered = scheduling_span.enter();
-    #[cfg(feature = "metrics")]
-    let started_at = std::time::Instant::now();
-
     // Step 1a: decide whether GPU observations are needed, then sample NVML
     // outside the scheduler lock.
     let observation_plan = {
@@ -287,8 +278,6 @@ pub(super) async fn trigger_scheduling(
     };
 
     if jobs_to_execute.is_empty() {
-        #[cfg(feature = "metrics")]
-        gflow::metrics::observe_scheduler_latency("trigger_scheduling", started_at.elapsed());
         return;
     }
 
@@ -485,9 +474,6 @@ pub(super) async fn trigger_scheduling(
             super::persistence::persist_pending_state(state, false).await;
         }
     }
-
-    #[cfg(feature = "metrics")]
-    gflow::metrics::observe_scheduler_latency("trigger_scheduling", started_at.elapsed());
 }
 
 fn prepare_jobs_under_lock(state_guard: &mut SchedulerRuntime) -> Vec<Job> {

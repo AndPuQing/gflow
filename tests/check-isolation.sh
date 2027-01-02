@@ -40,7 +40,7 @@ snapshot() {
 }
 snapshot > "$root/before"
 status=0
-cargo test --locked --all-features --workspace "$@" || status=$?
+cargo test --locked --workspace "$@" || status=$?
 snapshot > "$root/after"
 diff -u "$root/before" "$root/after"
 echo "Developer sessions, environment, configuration and data unchanged"

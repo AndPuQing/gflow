@@ -15,7 +15,6 @@ pub mod client;
 pub mod config;
 pub mod core;
 pub mod debug;
-pub mod metrics;
 pub mod multicall;
 pub mod paths;
 pub mod platform;

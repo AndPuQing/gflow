@@ -236,7 +236,6 @@ pub async fn run(config: gflow::config::Config, shared_mode: bool) -> anyhow::Re
                 .put(handlers::set_quota)
                 .delete(handlers::delete_quota),
         )
-        .route("/metrics", get(handlers::get_metrics))
         .route("/debug/state", get(handlers::debug_state))
         .route("/debug/jobs/{id}", get(handlers::debug_job))
         .route("/debug/metrics", get(handlers::debug_metrics))

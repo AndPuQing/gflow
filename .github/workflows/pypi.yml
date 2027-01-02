@@ -3,18 +3,46 @@ name: Maturin Build
 on:
     push:
         tags:
-            - "*"
+            - "v[0-9]+.[0-9]+.[0-9]+"
     workflow_dispatch:
 
 concurrency:
     group: ${{ github.workflow }}-${{ github.ref }}
-    cancel-in-progress: true
+    cancel-in-progress: false
 
 permissions:
     contents: read
 
 jobs:
+    build-web:
+        name: Build Web UI
+        runs-on: ubuntu-latest
+        timeout-minutes: 15
+        steps:
+            - uses: actions/checkout@v7
+            - name: Install Bun
+              uses: oven-sh/setup-bun@v2
+            - name: Cache Bun dependencies
+              uses: actions/cache@v4
+              with:
+                  path: ~/.bun/install/cache
+                  key: ${{ runner.os }}-bun-${{ hashFiles('web/bun.lock') }}
+                  restore-keys: |
+                      ${{ runner.os }}-bun-
+            - name: Install web dependencies
+              working-directory: web
+              run: bun install --frozen-lockfile
+            - name: Build web UI
+              run: bun run --cwd web build
+            - name: Upload web dist
+              uses: actions/upload-artifact@v7
+              with:
+                  name: web-dist
+                  path: web/dist
+                  retention-days: 1
+
     linux:
+        needs: [build-web]
         runs-on: ${{ matrix.platform.runner }}
         timeout-minutes: 60
         strategy:
@@ -26,13 +54,11 @@ jobs:
                       target: aarch64
         steps:
             - uses: actions/checkout@v7
-            - name: Install Bun
-              uses: oven-sh/setup-bun@v2
-            - name: Install web dependencies
-              working-directory: web
-              run: bun install --frozen-lockfile
-            - name: Build web UI
-              run: bun run --cwd web build
+            - name: Download web dist
+              uses: actions/download-artifact@v8
+              with:
+                  name: web-dist
+                  path: web/dist
             - name: Build wheels
               uses: PyO3/maturin-action@v1
               with:
@@ -50,6 +76,7 @@ jobs:
                   path: dist
 
     macos:
+        needs: [build-web]
         runs-on: ${{ matrix.platform.runner }}
         timeout-minutes: 60
         strategy:
@@ -61,13 +88,11 @@ jobs:
                       target: x86_64-apple-darwin
         steps:
             - uses: actions/checkout@v7
-            - name: Install Bun
-              uses: oven-sh/setup-bun@v2
-            - name: Install web dependencies
-              working-directory: web
-              run: bun install --frozen-lockfile
-            - name: Build web UI
-              run: bun run --cwd web build
+            - name: Download web dist
+              uses: actions/download-artifact@v8
+              with:
+                  name: web-dist
+                  path: web/dist
             - name: Build wheels
               uses: PyO3/maturin-action@v1
               with:
@@ -81,17 +106,16 @@ jobs:
                   path: dist
 
     sdist:
+        needs: [build-web]
         runs-on: ubuntu-latest
         timeout-minutes: 20
         steps:
             - uses: actions/checkout@v7
-            - name: Install Bun
-              uses: oven-sh/setup-bun@v2
-            - name: Install web dependencies
-              working-directory: web
-              run: bun install --frozen-lockfile
-            - name: Build web UI
-              run: bun run --cwd web build
+            - name: Download web dist
+              uses: actions/download-artifact@v8
+              with:
+                  name: web-dist
+                  path: web/dist
             - name: Build sdist
               uses: PyO3/maturin-action@v1
               with:
@@ -118,6 +142,8 @@ jobs:
             attestations: write
         steps:
             - uses: actions/download-artifact@v8
+              with:
+                  pattern: wheels-*
             - name: Generate artifact attestation
               uses: actions/attest-build-provenance@v4
               with:
