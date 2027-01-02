@@ -60,6 +60,11 @@ pub struct DaemonOverrideArgs {
 
 #[derive(Debug, Clone, Default, Args)]
 pub struct ServiceArgs {
+    /// Host a shared local queue via systemd user service (Linux)
+    #[cfg_attr(target_os = "linux", arg(long))]
+    #[cfg_attr(not(target_os = "linux"), arg(skip))]
+    pub share: bool,
+
     #[command(flatten)]
     pub daemon_overrides: DaemonOverrideArgs,
 }
@@ -103,7 +108,7 @@ pub enum Commands {
         #[command(flatten)]
         daemon_overrides: DaemonOverrideArgs,
     },
-    /// Start the daemon (systemd user service if available, else tmux, else direct process)
+    /// Start the daemon (systemd user service if installed, else direct process)
     #[command(visible_alias = "up")]
     Start {
         /// Coordinate a shared local queue without root (Linux)

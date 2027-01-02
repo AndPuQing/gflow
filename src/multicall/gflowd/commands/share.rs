@@ -21,9 +21,9 @@ fn check_personal() -> Result<()> {
         "Use your own account for shared scheduling"
     );
     ensure!(
-        !(super::systemd::unit_installed()? && super::systemd::is_active().unwrap_or(false))
+        !super::systemd::active_managed().unwrap_or(false)
             && lifecycle::direct_daemon_pid().is_none()
-            && !gflow::tmux::is_session_exist(super::TMUX_SESSION_NAME),
+            && !super::host::legacy_tmux_running(),
         "A personal daemon is running. Stop it first with 'gflowd down'."
     );
     Ok(())
@@ -104,7 +104,9 @@ pub(super) async fn join(owner: &str) -> Result<()> {
 pub(super) fn leave() -> Result<()> {
     if let Some(queue) = Queue::selected()? {
         ensure!(
-            queue.owner != shared::uid() || !lifecycle::daemon_lock_held(),
+            queue.owner != shared::uid()
+                || (!lifecycle::daemon_lock_held()
+                    && !super::systemd::active_managed().unwrap_or(false)),
             "Stop your shared daemon with 'gflowd down' before leaving"
         );
         Queue::leave()?;
@@ -137,9 +139,7 @@ fn owner_queue() -> Result<Queue> {
     Ok(queue)
 }
 
-pub(super) async fn start(options: &DaemonStartOptions<'_>) -> Result<()> {
-    let config = options.config_path.map(|p| p.to_owned());
-    super::validate_daemon_startup_config(&config, options)?;
+pub(super) fn prepare_owner_queue_for_install() -> Result<Queue> {
     let selected = selected_owner()?;
     if !selected {
         check_personal()?;
@@ -148,9 +148,21 @@ pub(super) async fn start(options: &DaemonStartOptions<'_>) -> Result<()> {
     if !selected {
         queue.select()?;
     }
+    Ok(queue)
+}
+
+pub(super) async fn start(options: &DaemonStartOptions<'_>) -> Result<()> {
+    let config = options.config_path.map(|p| p.to_owned());
+    super::validate_daemon_startup_config(&config, options)?;
+    let queue = prepare_owner_queue_for_install()?;
     let client = gflow::create_client(&config)?;
     ensure!(client.queue == Some(queue), "Shared queue identity changed");
-    if lifecycle::direct_daemon_pid().is_none() {
+    if super::host::ensure_systemd_mode_matches(super::systemd::UnitMode::Shared)? {
+        if !super::systemd::is_active()? {
+            println!("Starting shared queue via systemd user service...");
+            super::systemd::start()?;
+        }
+    } else if lifecycle::direct_daemon_pid().is_none() {
         super::up::start_daemon_direct(options, true)?;
     }
     for _ in 0..50 {
@@ -174,10 +186,15 @@ pub(super) async fn start(options: &DaemonStartOptions<'_>) -> Result<()> {
 
 pub(super) async fn stop() -> Result<()> {
     ensure!(selected_owner()?, "No shared queue selected");
-    if lifecycle::direct_daemon_pid().is_some() {
+    if super::systemd::active_managed().unwrap_or(false) {
+        super::systemd::stop().context("Cannot stop shared scheduler")?;
+        println!("gflowd stopped.");
+    } else if lifecycle::direct_daemon_pid().is_some() {
         super::down::stop_direct()
             .await
             .context("Cannot stop shared scheduler")?;
+    } else {
+        println!("gflowd is not running.");
     }
     Ok(())
 }

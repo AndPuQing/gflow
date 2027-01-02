@@ -1,7 +1,6 @@
 use anyhow::Result;
 use gflow::client::Client;
 use gflow::core::info::DaemonStatus;
-use gflow::tmux::is_session_exist;
 
 fn format_uptime(secs: u64) -> String {
     let days = secs / 86_400;
@@ -42,7 +41,21 @@ pub async fn handle_status(config_path: &Option<std::path::PathBuf>) -> Result<(
         match client.is_ready().await {
             Ok(true) => {
                 println!("Status: Running");
-                println!("Hosting: user process, local GPU leases.");
+                let is_owner = queue.owner == crate::multicall::shared::uid();
+                if is_owner && super::systemd::active_managed().unwrap_or(false) {
+                    println!(
+                        "Hosting: systemd user service ({}), local GPU leases.",
+                        super::systemd::SYSTEMD_UNIT
+                    );
+                } else if is_owner {
+                    if let Some(pid) = super::lifecycle::direct_daemon_pid() {
+                        println!("Hosting: direct process (PID {pid}), local GPU leases.");
+                    } else {
+                        println!("Hosting: user process, local GPU leases.");
+                    }
+                } else {
+                    println!("Hosting: user process, local GPU leases.");
+                }
                 print_daemon_summary(&client.get_daemon_status().await?);
             }
             Ok(false) => println!("Status: Recovering (not ready to accept jobs)"),
@@ -52,9 +65,7 @@ pub async fn handle_status(config_path: &Option<std::path::PathBuf>) -> Result<(
     }
 
     // systemd user service takes priority.
-    if super::systemd::unit_installed().unwrap_or(false)
-        && super::systemd::is_active().unwrap_or(false)
-    {
+    if super::systemd::active_managed().unwrap_or(false) {
         match client.get_health().await {
             Ok(health) if health.is_success() => {
                 println!("Status: Running");
@@ -99,9 +110,7 @@ pub async fn handle_status(config_path: &Option<std::path::PathBuf>) -> Result<(
         return Ok(());
     }
 
-    let session_exists = is_session_exist(super::TMUX_SESSION_NAME);
-
-    if !session_exists {
+    if !super::host::legacy_tmux_running() {
         println!("Status: Not running");
         println!("The gflowd daemon is not running.");
         return Ok(());
@@ -112,7 +121,7 @@ pub async fn handle_status(config_path: &Option<std::path::PathBuf>) -> Result<(
             if health.is_success() {
                 println!("Status: Running");
                 println!(
-                    "The gflowd daemon is running in tmux session '{}'.",
+                    "Hosting: legacy tmux session '{}' (run 'gflowd restart' to migrate).",
                     super::TMUX_SESSION_NAME
                 );
                 print_daemon_summary(&fetch_summary(&client).await);

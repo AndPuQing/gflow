@@ -1,9 +1,10 @@
 use super::cli::Commands;
-use anyhow::{anyhow, Context, Result};
+use anyhow::{anyhow, Result};
 use clap::CommandFactory;
 use clap_verbosity_flag::{Verbosity, VerbosityFilter};
 
 pub mod down;
+pub mod host;
 pub mod init;
 pub mod lifecycle;
 pub mod reload;
@@ -113,24 +114,6 @@ pub fn daemon_start_args(options: &DaemonStartOptions<'_>) -> Result<Vec<String>
     Ok(args)
 }
 
-/// Build a shell command that always starts daemon from the `gflow` multicall
-/// binary (preferring a sibling `gflow` next to the currently running binary,
-/// falling back to it). This avoids accidentally picking a stale
-/// `gflow`/`gflowd` from PATH, and works from debug `target/` builds where the
-/// wrapper dispatches in-process and `current_exe()` is the wrapper itself.
-pub fn daemon_start_command(options: &DaemonStartOptions<'_>) -> Result<String> {
-    let gflow_path = crate::multicall::multicall_executable()
-        .context("failed to resolve current gflow binary")?;
-    let exe = shell_escape::escape(gflow_path.to_string_lossy());
-
-    let mut command = format!("{exe}");
-    for arg in daemon_start_args(options)? {
-        command.push(' ');
-        command.push_str(&shell_escape::escape(arg.into()));
-    }
-    Ok(command)
-}
-
 fn daemon_verbosity_flag(verbosity: Verbosity) -> Option<&'static str> {
     match verbosity.filter() {
         VerbosityFilter::Off => Some("-q"),
@@ -202,11 +185,15 @@ pub async fn handle_commands(
             down::handle_down().await?;
         }
         #[cfg(target_os = "linux")]
-        Commands::Restart(overrides) | Commands::Reload(overrides) if share::selected_owner()? => {
+        Commands::Restart(overrides) if share::selected_owner()? => {
             let options = DaemonStartOptions::from_overrides(config_path, &overrides, verbosity);
             validate_daemon_startup_config(config_path, &options)?;
             share::stop().await?;
             share::start(&options).await?;
+        }
+        #[cfg(target_os = "linux")]
+        Commands::Reload(overrides) if share::selected_owner()? => {
+            reload::handle_reload(config_path, overrides, verbosity, true).await?;
         }
         Commands::Restart(daemon_overrides) => {
             let options =
@@ -216,17 +203,12 @@ pub async fn handle_commands(
             up::handle_up(config_path, daemon_overrides, verbosity).await?;
         }
         Commands::Reload(daemon_overrides) => {
-            reload::handle_reload(config_path, daemon_overrides, verbosity).await?;
+            reload::handle_reload(config_path, daemon_overrides, verbosity, false).await?;
         }
         Commands::Status => {
             status::handle_status(config_path).await?;
         }
         Commands::Service { action } => {
-            #[cfg(target_os = "linux")]
-            anyhow::ensure!(
-                crate::multicall::shared::Queue::selected()?.is_none(),
-                "The systemd user service is for personal mode. Run 'gflowd leave' first."
-            );
             systemd::handle_service(config_path, verbosity, action).await?;
         }
         Commands::Completion { shell } => {
@@ -246,8 +228,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn daemon_start_command_keeps_existing_default_verbosity() {
-        let command = daemon_start_command(&DaemonStartOptions {
+    fn daemon_start_args_keep_existing_default_verbosity() {
+        let args = daemon_start_args(&DaemonStartOptions {
             config_path: None,
             gpus: None,
             gpu_allocation_strategy: None,
@@ -255,12 +237,12 @@ mod tests {
             verbosity: Verbosity::new(0, 0),
         })
         .unwrap();
-        assert!(command.contains("__multicall gflowd -vvv"));
+        assert_eq!(args, vec!["__multicall", "gflowd", "-vvv"]);
     }
 
     #[test]
-    fn daemon_start_command_passes_explicit_verbosity_to_daemon() {
-        let warn_command = daemon_start_command(&DaemonStartOptions {
+    fn daemon_start_args_pass_explicit_verbosity_to_daemon() {
+        let warn_args = daemon_start_args(&DaemonStartOptions {
             config_path: None,
             gpus: None,
             gpu_allocation_strategy: None,
@@ -268,10 +250,9 @@ mod tests {
             verbosity: Verbosity::new(1, 0),
         })
         .unwrap();
-        assert!(warn_command.contains("__multicall gflowd -v"));
-        assert!(!warn_command.contains("__multicall gflowd -vvv"));
+        assert_eq!(warn_args, vec!["__multicall", "gflowd", "-v"]);
 
-        let silent_command = daemon_start_command(&DaemonStartOptions {
+        let silent_args = daemon_start_args(&DaemonStartOptions {
             config_path: None,
             gpus: None,
             gpu_allocation_strategy: None,
@@ -279,9 +260,9 @@ mod tests {
             verbosity: Verbosity::new(0, 1),
         })
         .unwrap();
-        assert!(silent_command.contains("__multicall gflowd -q"));
+        assert_eq!(silent_args, vec!["__multicall", "gflowd", "-q"]);
 
-        let trace_command = daemon_start_command(&DaemonStartOptions {
+        let trace_args = daemon_start_args(&DaemonStartOptions {
             config_path: None,
             gpus: None,
             gpu_allocation_strategy: None,
@@ -289,12 +270,12 @@ mod tests {
             verbosity: Verbosity::new(9, 0),
         })
         .unwrap();
-        assert!(trace_command.contains("__multicall gflowd -vvvv"));
+        assert_eq!(trace_args, vec!["__multicall", "gflowd", "-vvvv"]);
     }
 
     #[test]
-    fn daemon_start_command_passes_gpu_poll_interval_override() {
-        let command = daemon_start_command(&DaemonStartOptions {
+    fn daemon_start_args_pass_gpu_poll_interval_override() {
+        let args = daemon_start_args(&DaemonStartOptions {
             config_path: None,
             gpus: None,
             gpu_allocation_strategy: None,
@@ -302,12 +283,14 @@ mod tests {
             verbosity: Verbosity::new(0, 0),
         })
         .unwrap();
-        assert!(command.contains("--gpu-poll-interval-secs-internal 3"));
+        assert!(args
+            .windows(2)
+            .any(|w| w == ["--gpu-poll-interval-secs-internal", "3"]));
     }
 
     #[test]
-    fn daemon_start_command_rejects_zero_gpu_poll_interval() {
-        let error = daemon_start_command(&DaemonStartOptions {
+    fn daemon_start_args_reject_zero_gpu_poll_interval() {
+        let error = daemon_start_args(&DaemonStartOptions {
             config_path: None,
             gpus: None,
             gpu_allocation_strategy: None,
@@ -388,8 +371,8 @@ gpu_poll_interval_secs = 0
     }
 
     #[test]
-    fn daemon_start_command_passes_config_path_to_daemon() {
-        let command = daemon_start_command(&DaemonStartOptions {
+    fn daemon_start_args_pass_config_path_to_daemon() {
+        let args = daemon_start_args(&DaemonStartOptions {
             config_path: Some(std::path::Path::new("/tmp/custom gflow.toml")),
             gpus: None,
             gpu_allocation_strategy: None,
@@ -397,7 +380,9 @@ gpu_poll_interval_secs = 0
             verbosity: Verbosity::new(0, 0),
         })
         .unwrap();
-        assert!(command.contains("__multicall gflowd -c '/tmp/custom gflow.toml'"));
+        assert!(args
+            .windows(2)
+            .any(|w| w == ["-c", "/tmp/custom gflow.toml"]));
     }
 
     #[test]

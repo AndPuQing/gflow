@@ -1,6 +1,6 @@
+use super::systemd::UnitMode;
 use anyhow::{bail, Context, Result};
 use clap_verbosity_flag::Verbosity;
-use gflow::tmux::{is_session_exist, TmuxSession};
 use std::time::Duration;
 
 pub async fn handle_up(
@@ -8,13 +8,13 @@ pub async fn handle_up(
     daemon_overrides: super::super::cli::DaemonOverrideArgs,
     verbosity: Verbosity,
 ) -> Result<()> {
-    // systemd user service takes priority when installed and active.
-    if super::systemd::unit_installed()? && super::systemd::is_active()? {
-        println!("gflowd is already running (systemd user service).");
-        println!("Use `gflowd restart` to restart it.");
-        return Ok(());
-    }
-    if super::systemd::unit_installed()? {
+    // systemd user service takes priority when installed and reachable.
+    if super::host::ensure_systemd_mode_matches(UnitMode::Personal)? {
+        if super::systemd::is_active()? {
+            println!("gflowd is already running (systemd user service).");
+            println!("Use `gflowd restart` to restart it.");
+            return Ok(());
+        }
         println!("Starting via systemd user service...");
         super::systemd::start()?;
         println!("gflowd started (systemd user service).");
@@ -49,36 +49,22 @@ pub async fn handle_up(
         super::DaemonStartOptions::from_overrides(config_path, &daemon_overrides, verbosity);
     super::validate_daemon_startup_config(config_path, &start_options)?;
 
-    if gflow::tmux::tmux_available() {
-        let command = super::daemon_start_command(&start_options)?;
-        let session = TmuxSession::create(super::TMUX_SESSION_NAME.to_string())?;
-
-        session.try_send_command(&command)?;
-
-        println!(
-            "gflowd started in tmux session '{}'.",
-            super::TMUX_SESSION_NAME
-        );
-    } else {
-        start_daemon_direct(&start_options, false)?;
-    }
-
+    start_daemon_direct(&start_options, false)?;
     Ok(())
 }
 
-/// Host the daemon as a detached process (no tmux). The daemon itself takes
-/// an exclusive flock on `gflowd.lock` and writes its identity there, so
-/// `gflowd down` / `gflowd status` can manage it safely (no stale pidfile,
+/// Host the daemon as a detached process. The daemon itself takes an exclusive
+/// flock on `gflowd.lock` and writes its identity there, so `gflowd down` /
+/// `gflowd reload` / `gflowd status` can manage it safely (no stale pidfile,
 /// no PID-reuse mis-kills).
 pub(super) fn start_daemon_direct(
     options: &super::DaemonStartOptions<'_>,
     shared: bool,
-) -> Result<()> {
+) -> Result<u32> {
     let exe = crate::multicall::multicall_executable()
         .context("failed to resolve current gflow binary")?;
     let mut args = super::daemon_start_args(options)?;
-    // Internal flag: tells the daemon it is being hosted directly and must
-    // hold the daemon flock for its lifetime.
+    // Internal flag: tells the daemon it must hold the daemon flock for its lifetime.
     args.push("--direct-internal".to_string());
     if shared {
         args.push("--share-internal".into());
@@ -140,7 +126,7 @@ pub(super) fn start_daemon_direct(
 
     println!("gflowd started (direct mode, PID {}).", pid);
     println!("Logs: {}", out_path.display());
-    Ok(())
+    Ok(pid)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -154,8 +140,7 @@ enum ExistingDaemonState {
 async fn existing_daemon_state(
     config_path: &Option<std::path::PathBuf>,
 ) -> Result<ExistingDaemonState> {
-    // Direct (flock/pidfile) mode first.
-    if super::lifecycle::direct_daemon_pid().is_some() {
+    if super::lifecycle::direct_daemon_pid().is_some() || super::host::legacy_tmux_running() {
         let client = gflow::create_client_or_default(config_path)?;
         return Ok(match client.get_health().await {
             Ok(status) if status.is_success() => ExistingDaemonState::Healthy,
@@ -164,15 +149,5 @@ async fn existing_daemon_state(
         });
     }
 
-    if !is_session_exist(super::TMUX_SESSION_NAME) {
-        return Ok(ExistingDaemonState::NotPresent);
-    }
-
-    let client = gflow::create_client_or_default(config_path)?;
-
-    Ok(match client.get_health().await {
-        Ok(status) if status.is_success() => ExistingDaemonState::Healthy,
-        Ok(status) => ExistingDaemonState::Unhealthy(status.as_u16()),
-        Err(error) => ExistingDaemonState::Unreachable(error.to_string()),
-    })
+    Ok(ExistingDaemonState::NotPresent)
 }

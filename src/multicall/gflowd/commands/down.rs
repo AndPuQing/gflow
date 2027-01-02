@@ -1,12 +1,9 @@
 use anyhow::Result;
 use std::time::Duration;
-use tmux_interface::{KillSession, Tmux};
 
 pub async fn handle_down() -> Result<()> {
     // systemd user service takes priority when installed and active.
-    if super::systemd::unit_installed().unwrap_or(false)
-        && super::systemd::is_active().unwrap_or(false)
-    {
+    if super::systemd::active_managed().unwrap_or(false) {
         super::systemd::stop()?;
         println!("gflowd stopped.");
         return Ok(());
@@ -16,17 +13,17 @@ pub async fn handle_down() -> Result<()> {
         return stop_direct().await;
     }
 
-    let session = gflow::tmux::exact_session_target(super::TMUX_SESSION_NAME);
-    if let Err(e) = Tmux::with_command(KillSession::new().target_session(session)).output() {
-        eprintln!("Failed to stop gflowd: {e}");
-    } else {
+    if super::host::stop_legacy_tmux()? {
         println!("gflowd stopped.");
+        return Ok(());
     }
+
+    println!("gflowd is not running.");
     Ok(())
 }
 
 pub(super) async fn stop_direct() -> Result<()> {
-    // Direct (flock/pidfile) mode first.
+    // Direct (flock/pidfile) mode.
     if let Some(pid) = super::lifecycle::direct_daemon_pid() {
         // Re-verify identity immediately before signalling so a PID that was
         // recycled to an unrelated process since the liveness probe is never
