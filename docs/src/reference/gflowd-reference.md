@@ -85,7 +85,7 @@ gflowd start [--share] [--gpus <indices>] [--gpu-allocation-strategy <strategy>]
 
 ### `gflowd reload`
 
-Reload the daemon (personal or shared) via `SIGUSR2` handoff so durable job runners survive. Installed systemd services restart via `systemctl --user start`; transient systemd units are relaunched via `systemd-run --user` with the latest CLI overrides. Legacy tmux-hosted daemons should run `gflowd restart` to migrate.
+Reload the daemon (personal or shared) via `SIGUSR2` handoff so durable job runners survive. Installed systemd services restart via `systemctl --user start`; transient systemd units are relaunched via `systemd-run --user` with the latest CLI overrides. Legacy tmux-hosted personal daemons are migrated automatically via `SIGUSR2` without interrupting running jobs.
 
 ```bash
 gflowd reload [--gpus <indices>] [--gpu-allocation-strategy <strategy>] [--gpu-poll-interval-secs <seconds>]

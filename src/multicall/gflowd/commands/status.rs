@@ -47,6 +47,12 @@ pub async fn handle_status(config_path: &Option<std::path::PathBuf>) -> Result<(
                         "Hosting: systemd user service ({}), local GPU leases.",
                         super::systemd::SYSTEMD_UNIT
                     );
+                    if super::systemd::unit_uses_legacy_format().unwrap_or(false) {
+                        println!(
+                            "Note: {} uses an older unit format; run 'gflowd service install --share' when convenient to refresh it.",
+                            super::systemd::SYSTEMD_UNIT
+                        );
+                    }
                 } else if is_owner && super::systemd::active_transient().unwrap_or(false) {
                     if let Some(pid) = super::lifecycle::direct_daemon_pid() {
                         println!(
@@ -135,6 +141,12 @@ pub async fn handle_status(config_path: &Option<std::path::PathBuf>) -> Result<(
                     "Hosting: systemd user service ({}).",
                     super::systemd::SYSTEMD_UNIT
                 );
+                if super::systemd::unit_uses_legacy_format().unwrap_or(false) {
+                    println!(
+                        "Note: {} uses an older unit format; run 'gflowd service install' when convenient to refresh it.",
+                        super::systemd::SYSTEMD_UNIT
+                    );
+                }
                 print_daemon_summary(&fetch_summary(&client).await);
             }
             Ok(_) => {
@@ -212,7 +224,7 @@ pub async fn handle_status(config_path: &Option<std::path::PathBuf>) -> Result<(
             if health.is_success() {
                 println!("Status: Running");
                 println!(
-                    "Hosting: legacy tmux session '{}' (run 'gflowd restart' to migrate).",
+                    "Hosting: legacy tmux session '{}' (run 'gflowd reload' to migrate without interrupting jobs).",
                     super::TMUX_SESSION_NAME
                 );
                 print_daemon_summary(&fetch_summary(&client).await);

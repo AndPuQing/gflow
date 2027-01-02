@@ -84,7 +84,7 @@ gflowd start [--share] [--gpus <indices>] [--gpu-allocation-strategy <strategy>]
 
 ### `gflowd reload`
 
-通过 `SIGUSR2` 交接重载守护进程（同时支持个人与共享模式），持久作业 runner 会保留；持久 systemd 服务发送 `SIGUSR2` 退出后通过 `systemctl --user start` 启动；瞬态 systemd 服务会按最新 CLI 参数重新通过 `systemd-run --user` 拉起。历史 tmux 托管的守护进程请执行 `gflowd restart` 迁移。
+通过 `SIGUSR2` 交接重载守护进程（同时支持个人与共享模式），持久作业 runner 会保留；持久 systemd 服务发送 `SIGUSR2` 退出后通过 `systemctl --user start` 启动；瞬态 systemd 服务会按最新 CLI 参数重新通过 `systemd-run --user` 拉起。历史 tmux 托管的个人守护进程会通过 `SIGUSR2` 自动平滑迁移，不中断运行中的任务。
 
 ```bash
 gflowd reload [--gpus <indices>] [--gpu-allocation-strategy <strategy>] [--gpu-poll-interval-secs <seconds>]

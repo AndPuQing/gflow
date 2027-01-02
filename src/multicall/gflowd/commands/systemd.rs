@@ -135,6 +135,21 @@ fn parse_unit_mode(content: &str) -> UnitMode {
     }
 }
 
+fn parse_unit_is_legacy(content: &str) -> bool {
+    !content.contains("--direct-internal")
+}
+
+/// Whether the installed `gflowd.service` predates `--direct-internal`.
+pub fn unit_uses_legacy_format() -> Result<bool> {
+    let path = systemd_unit_path()?;
+    if !path.exists() {
+        return Ok(false);
+    }
+    let content = std::fs::read_to_string(&path)
+        .with_context(|| format!("Failed to read systemd unit {}", path.display()))?;
+    Ok(parse_unit_is_legacy(&content))
+}
+
 /// Determine whether the installed unit runs in personal or shared mode.
 pub fn installed_mode() -> Result<Option<UnitMode>> {
     let path = systemd_unit_path()?;
@@ -355,6 +370,7 @@ pub async fn handle_service(
             );
             super::validate_daemon_startup_config(config_path, &start_options)?;
 
+            let was_active = active_managed().unwrap_or(false);
             let exec_start = unit_exec_start(&start_options, shared)?;
             let path = systemd_unit_path()?;
             if let Some(parent) = path.parent() {
@@ -365,9 +381,29 @@ pub async fn handle_service(
                 .with_context(|| format!("Failed to write systemd unit {}", path.display()))?;
 
             systemctl(&["daemon-reload"])?;
-            systemctl(&["enable", "--now", SYSTEMD_UNIT])?;
+            systemctl(&["enable", SYSTEMD_UNIT])?;
             let mode = if shared { "shared" } else { "personal" };
-            println!("gflowd systemd user service ({mode} mode) installed and started.");
+            if was_active {
+                println!("Reloading running gflowd systemd user service with updated unit...");
+                let _ = kill_main_sigusr2();
+                let mut exited = false;
+                for _ in 0..50 {
+                    if !is_active().unwrap_or(false) && !super::lifecycle::daemon_lock_held() {
+                        exited = true;
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+                if exited {
+                    start()?;
+                } else {
+                    systemctl(&["restart", SYSTEMD_UNIT])?;
+                }
+                println!("gflowd systemd user service ({mode} mode) updated and reloaded.");
+            } else {
+                start()?;
+                println!("gflowd systemd user service ({mode} mode) installed and started.");
+            }
             println!("Unit: {}", path.display());
             println!("gflowd will auto-start on login and restart on crash.");
         }
@@ -495,5 +531,15 @@ mod tests {
                 "--share-internal",
             ]
         );
+    }
+
+    #[test]
+    fn parse_unit_is_legacy_detects_missing_direct_internal() {
+        assert!(parse_unit_is_legacy(
+            "ExecStart=/bin/gflow __multicall gflowd -vvv"
+        ));
+        assert!(!parse_unit_is_legacy(
+            "ExecStart=/bin/gflow __multicall gflowd -vvv --direct-internal"
+        ));
     }
 }

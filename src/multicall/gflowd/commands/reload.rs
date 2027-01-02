@@ -154,10 +154,61 @@ pub async fn handle_reload(
     }
 
     if super::host::legacy_tmux_running() {
-        bail!(
-            "gflowd is running in a legacy tmux session ('{}').              Run 'gflowd restart' to migrate to direct hosting.",
-            super::TMUX_SESSION_NAME
+        if shared {
+            bail!(
+                "gflowd is running in a legacy tmux session ('{}'). \
+                 Run 'gflowd restart' to migrate to shared hosting.",
+                super::TMUX_SESSION_NAME
+            );
+        }
+        let Some(old_pid) = client
+            .get_health_with_pid()
+            .await
+            .ok()
+            .flatten()
+            .filter(|pid| *pid != std::process::id())
+        else {
+            bail!(
+                "Could not query PID from legacy tmux session '{}' via /health; \
+                 run 'gflowd restart' to migrate.",
+                super::TMUX_SESSION_NAME
+            );
+        };
+        println!(
+            "Migrating legacy tmux-hosted gflowd ('{}', PID {})...",
+            super::TMUX_SESSION_NAME,
+            old_pid
         );
+        let _ = gflow::platform::process::signal_pid(old_pid as i32, libc::SIGUSR2);
+
+        let mut exited = false;
+        for _ in 0..50 {
+            if !super::lifecycle::process_alive(old_pid) {
+                exited = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        if !exited {
+            bail!(
+                "Legacy tmux daemon (PID {}) did not exit within 5s after SIGUSR2; \
+                 run 'gflowd restart' to replace it.",
+                old_pid
+            );
+        }
+        let _ = super::host::stop_legacy_tmux();
+
+        println!("Starting new daemon instance...");
+        let new_pid = super::up::start_daemon_auto(&start_options, false)?;
+        println!("Verifying new daemon...");
+        if !wait_for_ready(&client, false, Some(new_pid)).await {
+            tracing::warn!(
+                "Could not confirm new daemon (PID {}) responsiveness within 10s",
+                new_pid
+            );
+        }
+        println!("gflowd reloaded successfully.");
+        return Ok(());
     }
 
     bail!("gflowd is not running. Start it with 'gflowd up'.")
