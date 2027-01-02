@@ -352,7 +352,7 @@ impl Scheduler {
                     } else {
                         PlacementBasis::Sequential
                     };
-                    (GpuIds::from_slice(&candidates[..count]), basis)
+                    (GpuIds::from(&candidates[..count]), basis)
                 }
             };
             if let Some(plan) = long.as_ref() {

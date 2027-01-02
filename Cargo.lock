@@ -1273,7 +1273,7 @@ dependencies = [
  "serde_json",
  "serde_yaml",
  "shell-escape",
- "smallvec",
+ "smallvec 2.0.0",
  "socket2",
  "strum",
  "tabled",
@@ -1348,7 +1348,7 @@ dependencies = [
  "nonempty",
  "parking_lot",
  "signal-hook",
- "smallvec",
+ "smallvec 1.15.1",
  "thiserror 2.0.18",
 ]
 
@@ -1375,7 +1375,7 @@ dependencies = [
  "gix-quote",
  "gix-trace",
  "kstring",
- "smallvec",
+ "smallvec 1.15.1",
  "thiserror 2.0.18",
  "unicode-bom",
 ]
@@ -1438,7 +1438,7 @@ dependencies = [
  "gix-path",
  "gix-ref",
  "gix-sec",
- "smallvec",
+ "smallvec 1.15.1",
  "thiserror 2.0.18",
  "unicode-bom",
 ]
@@ -1590,7 +1590,7 @@ dependencies = [
  "gix-quote",
  "gix-trace",
  "gix-utils",
- "smallvec",
+ "smallvec 1.15.1",
  "thiserror 2.0.18",
 ]
 
@@ -1690,7 +1690,7 @@ dependencies = [
  "libc",
  "memmap2",
  "rustix",
- "smallvec",
+ "smallvec 1.15.1",
  "thiserror 2.0.18",
 ]
 
@@ -1734,7 +1734,7 @@ dependencies = [
  "gix-utils",
  "gix-validate",
  "itoa",
- "smallvec",
+ "smallvec 1.15.1",
  "thiserror 2.0.18",
 ]
 
@@ -1776,7 +1776,7 @@ dependencies = [
  "gix-tempfile",
  "memmap2",
  "parking_lot",
- "smallvec",
+ "smallvec 1.15.1",
  "thiserror 2.0.18",
 ]
 
@@ -1901,7 +1901,7 @@ dependencies = [
  "gix-hash",
  "gix-revision",
  "gix-validate",
- "smallvec",
+ "smallvec 1.15.1",
  "thiserror 2.0.18",
 ]
 
@@ -1936,7 +1936,7 @@ dependencies = [
  "gix-hash",
  "gix-hashtable",
  "gix-object",
- "smallvec",
+ "smallvec 1.15.1",
  "thiserror 2.0.18",
 ]
 
@@ -2053,7 +2053,7 @@ dependencies = [
  "gix-hashtable",
  "gix-object",
  "gix-revwalk",
- "smallvec",
+ "smallvec 1.15.1",
  "thiserror 2.0.18",
 ]
 
@@ -2295,7 +2295,7 @@ dependencies = [
  "itoa",
  "pin-project-lite",
  "pin-utils",
- "smallvec",
+ "smallvec 1.15.1",
  "tokio",
  "want",
 ]
@@ -2401,7 +2401,7 @@ dependencies = [
  "icu_normalizer_data",
  "icu_properties",
  "icu_provider",
- "smallvec",
+ "smallvec 1.15.1",
  "zerovec",
 ]
 
@@ -2463,7 +2463,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3b0875f23caa03898994f6ddc501886a45c7d3d62d04d2d90788d47be1b1e4de"
 dependencies = [
  "idna_adapter",
- "smallvec",
+ "smallvec 1.15.1",
  "utf8_iter",
 ]
 
@@ -3014,7 +3014,7 @@ dependencies = [
  "cfg-if",
  "libc",
  "redox_syscall",
- "smallvec",
+ "smallvec 1.15.1",
  "windows-link",
 ]
 
@@ -3997,8 +3997,14 @@ name = "smallvec"
 version = "1.15.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "67b1b7a3b5fe4f1376887184045fcf45c69e92af734b7aaddc05fb777b6fbd03"
+
+[[package]]
+name = "smallvec"
+version = "2.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "67e30a71d94fb456138fe66a47afec4a944113e0ae911e6f58237c089ed39915"
 dependencies = [
- "serde",
+ "serde_core",
 ]
 
 [[package]]
@@ -4567,7 +4573,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sharded-slab",
- "smallvec",
+ "smallvec 1.15.1",
  "thread_local",
  "tracing",
  "tracing-core",

@@ -1151,7 +1151,7 @@ fn create_dependency_chain(scheduler: &mut Scheduler, chain_length: usize) {
         let mut job = create_test_job(i as u32);
         if i > 0 {
             // Each job depends on the previous one
-            job.depends_on_ids = smallvec::smallvec![i as u32];
+            job.depends_on_ids = [i as u32].into();
             job.auto_cancel_on_dependency_failure = true;
         }
         scheduler.submit_job(job);
@@ -1167,7 +1167,7 @@ fn create_fan_out_dependencies(scheduler: &mut Scheduler, root_id: u32, fan_out_
     // Create dependent jobs
     for i in 0..fan_out_count {
         let mut job = create_test_job(root_id + i as u32 + 1);
-        job.depends_on_ids = smallvec::smallvec![root_id];
+        job.depends_on_ids = [root_id].into();
         job.auto_cancel_on_dependency_failure = true;
         scheduler.submit_job(job);
     }
@@ -1189,7 +1189,7 @@ fn create_dependency_tree(scheduler: &mut Scheduler, levels: usize, width: usize
         for parent_id in &current_level_jobs {
             for _child in 0..width {
                 let mut job = create_test_job(next_job_id);
-                job.depends_on_ids = smallvec::smallvec![*parent_id];
+                job.depends_on_ids = [*parent_id].into();
                 job.auto_cancel_on_dependency_failure = true;
                 scheduler.submit_job(job);
                 next_level_jobs.push(next_job_id);
@@ -1322,7 +1322,7 @@ fn bench_auto_cancel_at_scale(c: &mut Criterion) {
                         for i in root_count..total_jobs {
                             let mut job = create_test_job(i as u32);
                             let root_id = ((i % root_count) + 1) as u32;
-                            job.depends_on_ids = smallvec::smallvec![root_id];
+                            job.depends_on_ids = [root_id].into();
                             job.auto_cancel_on_dependency_failure = true;
                             scheduler.submit_job(job);
                         }

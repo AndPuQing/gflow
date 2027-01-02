@@ -98,7 +98,7 @@ impl GpuTopology {
         debug_assert!(count <= candidates.len());
         if count == 0 || candidates.len() == count {
             return (
-                GpuIds::from_slice(&candidates[..count]),
+                GpuIds::from(&candidates[..count]),
                 PlacementBasis::OnlyChoice,
             );
         }
