@@ -112,6 +112,8 @@ impl TmuxTestGuard {
 impl Drop for TmuxTestGuard {
     fn drop(&mut self) {
         if let Some(pgid) = self.pgid {
+            // SAFETY: `pgid` was captured from this test's spawned tmux session
+            // leader and is negated to target only that test process group.
             unsafe {
                 libc::kill(-pgid, libc::SIGKILL);
             }
@@ -343,6 +345,8 @@ fn test_process_executor_tracks_and_terminates_process_group() {
 
         // The child must be a session leader so its pid == pgid.
         let pid = executor.processes.lock().unwrap().get(&9001).unwrap().pid;
+        // SAFETY: `getpgid` only queries the kernel for the process group ID
+        // of the child PID spawned by this test and has no memory-safety preconditions.
         let pgid = unsafe { libc::getpgid(pid) };
         assert_eq!(pgid, pid, "child should be its own process group leader");
 

@@ -10,6 +10,7 @@ const PARENT: &str = "_GFLOW_SANDBOX_PARENT";
 const PATH: &str = "/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin:/usr/local/bin";
 
 fn tmux_socket(root: &Path) -> PathBuf {
+    // SAFETY: `geteuid` takes no pointers, has no preconditions, and cannot cause UB.
     let uid = unsafe { libc::geteuid() };
     root.join(format!("tmux-{uid}/default"))
 }
@@ -23,7 +24,9 @@ pub fn enter() -> bool {
 /// Supply paths relative to the sandbox work directory at process startup.
 pub fn enter_with_paths(paths: &[(&str, &str)]) -> bool {
     if let Ok(parent) = env::var(PARENT) {
-        assert_eq!(parent, unsafe { libc::getppid() }.to_string());
+        // SAFETY: `getppid` takes no pointers, has no preconditions, and cannot cause UB.
+        let ppid = unsafe { libc::getppid() };
+        assert_eq!(parent, ppid.to_string());
         let root = PathBuf::from(env::var_os("HOME").unwrap());
         assert_eq!(
             env::var_os("TMUX_TMPDIR").as_deref(),

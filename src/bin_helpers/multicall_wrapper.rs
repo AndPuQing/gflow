@@ -32,7 +32,7 @@ fn do_exec(command_name: &str) -> Result<ExitCode, String> {
         if !dev_auto_disabled() {
             if let Some(repo_root) = find_gflow_repo_root() {
                 if is_repo_target_binary(&repo_root, &exe) {
-                    return dispatch_in_process(command_name, forwarded_args.clone());
+                    return dispatch_in_process(command_name, forwarded_args);
                 }
                 return exec_with_cargo(repo_root, multicall_args(command_name, forwarded_args));
             }

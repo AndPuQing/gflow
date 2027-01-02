@@ -191,3 +191,13 @@ codegen-units = 1
 # The profile that 'cargo dist' will build with.
 [profile.dist]
 inherits = "minimal-size"
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[lints.clippy]
+dbg_macro = "warn"
+todo = "warn"
+redundant_clone = "warn"
+inefficient_to_string = "warn"
+undocumented_unsafe_blocks = "warn"

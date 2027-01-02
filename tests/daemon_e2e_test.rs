@@ -28,6 +28,7 @@ impl PortLease {
         use std::os::unix::fs::DirBuilderExt;
         use std::os::unix::io::AsRawFd;
 
+        // SAFETY: `geteuid` takes no pointers, has no preconditions, and cannot cause UB.
         let uid = unsafe { libc::geteuid() };
         let lock_dir = PathBuf::from(format!("/tmp/gflow-e2e-ports-{uid}"));
         let _ = std::fs::DirBuilder::new()
@@ -48,6 +49,8 @@ impl PortLease {
                 .write(true)
                 .open(&lock_path)
                 .expect("failed to open port lease lock file");
+            // SAFETY: `file` is open and owned for the duration of this call,
+            // so `as_raw_fd()` yields a valid descriptor for `flock`.
             let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
             if rc == 0 {
                 drop(probe);
@@ -63,6 +66,8 @@ impl PortLease {
 
 fn process_running(pid: u32) -> bool {
     // Probe the test daemon without relying on Linux procfs on macOS.
+    // SAFETY: Signal 0 performs only an existence/permission check without
+    // delivering a signal or dereferencing any pointers.
     unsafe { libc::kill(pid as libc::pid_t, 0) == 0 }
 }
 
@@ -369,6 +374,8 @@ impl TestSandbox {
         if self.direct_daemon {
             if let Some(mut child) = self.daemon_child.take() {
                 #[cfg(unix)]
+                // SAFETY: `child` is the direct daemon process owned by this test
+                // sandbox and has not been waited on yet, so its PID has not been reused.
                 unsafe {
                     libc::kill(child.id() as libc::pid_t, libc::SIGTERM);
                 }
@@ -1328,6 +1335,8 @@ async fn process_executor_re_adopts_after_daemon_handoff() {
         .as_ref()
         .expect("direct daemon child")
         .id();
+    // SAFETY: `old_pid` belongs to the unwaited direct daemon `Child` owned by
+    // this test sandbox, so the PID is valid and has not been reused.
     unsafe {
         libc::kill(old_pid as libc::pid_t, libc::SIGUSR2);
     }
@@ -1477,6 +1486,8 @@ async fn process_executor_detects_zombie_when_process_dies_without_reporting() {
     // SIGKILL the whole process group so the runner cannot record a result.
     let wrapper_pid =
         wait_for_runner_pid(&sandbox.data_dir(), response.id, Duration::from_secs(10)).await;
+    // SAFETY: `wrapper_pid` is the live runner process group leader spawned by
+    // this test sandbox; negating it sends SIGKILL only to that job's group.
     unsafe {
         libc::kill(-(wrapper_pid as libc::pid_t), libc::SIGKILL);
     }

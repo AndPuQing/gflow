@@ -176,7 +176,7 @@ pub async fn handle_init(config_path: &Option<PathBuf>, args: InitArgs) -> anyho
             .interact()
             .map_err(map_dialoguer_err)?;
         cfg.timezone = if use_detected {
-            Some(detected_timezone.clone())
+            Some(detected_timezone)
         } else {
             None
         };

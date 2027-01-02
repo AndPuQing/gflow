@@ -181,7 +181,10 @@ fn launch(job: &Job, path: &Path) -> Result<()> {
 // have its PID reused between listing it and signalling it until we reap it.
 fn empty() -> Result<bool> {
     loop {
-        match unsafe { libc::waitpid(-1, std::ptr::null_mut(), libc::WNOHANG) } {
+        // SAFETY: Calling waitpid with a null status pointer and WNOHANG is
+        // valid POSIX usage; this single-threaded subreaper owns all child reaping.
+        let waited = unsafe { libc::waitpid(-1, std::ptr::null_mut(), libc::WNOHANG) };
+        match waited {
             0 => return Ok(false),
             -1 => {
                 let error = io::Error::last_os_error();
@@ -205,6 +208,8 @@ async fn cancel(children: &mut Signal) -> Result<()> {
         for pid in fs::read_to_string("/proc/thread-self/children")?.split_whitespace() {
             let pid = pid.parse::<i32>()?;
             ensure!(pid > 1, "Unexpected child PID");
+            // SAFETY: `pid > 1` is validated above, and exited children are not
+            // reaped while this single-threaded process is in `cancel`.
             unsafe {
                 libc::kill(pid, if force { libc::SIGKILL } else { libc::SIGTERM });
             }

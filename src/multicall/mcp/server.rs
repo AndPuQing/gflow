@@ -210,7 +210,7 @@ impl GflowMcpServer {
         structured_response(json!({
             "job_id": params.job_id,
             "log_path": log_path,
-            "text": if program_output.is_empty() { cleaned.clone() } else { program_output.clone() },
+            "text": if program_output.is_empty() { cleaned.as_str() } else { program_output.as_str() },
             "program_output": if program_output.is_empty() { Value::Null } else { json!(program_output) },
             "full_text": cleaned,
         }))
