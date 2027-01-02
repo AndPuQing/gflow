@@ -63,20 +63,17 @@ pub(super) async fn zombie_monitor_task(state: SharedState, event_bus: Arc<Event
                 .job_runtimes()
                 .iter()
                 .filter(|rt| rt.state == JobState::Running)
-                .filter(|rt| {
-                    !state_guard.dispatching.contains(&rt.id)
-                        && !state_guard.terminating.contains(&rt.id)
-                })
-                .filter(|rt| {
+                .filter(|rt| match state_guard.active_lifecycles.get(&rt.id) {
+                    Some(ActiveLifecycle::Dispatching | ActiveLifecycle::Terminating) => false,
                     // A group may outlive its leader or the last escalation
                     // signal. Probe it instead of the runner/session then.
-                    if let Some(Some(exited)) = state_guard.timing_out.get(&rt.id) {
+                    Some(ActiveLifecycle::Draining(exited)) => {
                         if exited() {
                             state_guard.deadlines_changed.notify_one();
                         }
-                        return false;
+                        false
                     }
-                    true
+                    Some(ActiveLifecycle::StopFailed) | None => true,
                 })
                 .map(|rt| {
                     let run_name = state_guard
@@ -210,14 +207,14 @@ async fn finalize_execution_result(
         let Some(job) = state_guard.get_job(result.job_id) else {
             return;
         };
-        if state_guard.terminating.contains(&result.job_id) {
+        if state_guard.is_terminating(result.job_id) {
             return;
         }
-        if matches!(state_guard.timing_out.get(&result.job_id), Some(None)) {
+        if state_guard.is_stop_failed(result.job_id) {
             // A failed stop followed by a failed probe is still unknown.
             // Only a real exit result settles it, without a retry.
             if result.exit_code.is_some() || result.signal.is_some() {
-                state_guard.timing_out.remove(&result.job_id);
+                state_guard.active_lifecycles.remove(&result.job_id);
                 if state_guard.timeout_job(result.job_id).await.is_some() {
                     event_bus.publish(SchedulerEvent::JobTimedOut {
                         job_id: result.job_id,
@@ -396,17 +393,20 @@ pub(super) async fn off_hours_monitor_task(
 /// A stop already in flight must not continually re-arm an expired deadline.
 fn job_deadline(state: &SchedulerRuntime, id: u32) -> Option<SystemTime> {
     use gflow::core::job::AttemptPhase;
-    // A launch in flight holds no scheduler lock; defer deadline handling
-    // until the executor has registered the runner.
-    if state.dispatching.contains(&id) || state.terminating.contains(&id) {
+    let lifecycle_blocks_deadline = match state.active_lifecycles.get(&id) {
+        Some(
+            ActiveLifecycle::Dispatching
+            | ActiveLifecycle::Terminating
+            | ActiveLifecycle::StopFailed,
+        ) => true,
+        Some(ActiveLifecycle::Draining(exited)) => !exited(),
+        None => false,
+    };
+    if lifecycle_blocks_deadline {
         return None;
     }
     let (spec, rt) = state.scheduler.get_job_parts(id)?;
     if rt.state != JobState::Running
-        || state
-            .timing_out
-            .get(&id)
-            .is_some_and(|check| check.as_ref().is_none_or(|exited| !exited()))
         || spec
             .shared
             .as_ref()
@@ -465,18 +465,23 @@ pub(super) async fn timeout_monitor_task(state: SharedState, event_bus: Arc<Even
 
             // Keep the running allocation and its expired deadline until the
             // executor confirms exit. Other deadlines remain independently armed.
-            if rt.timing_out.remove(&job_id).is_some() {
-                if let Some(retry) = rt.timeout_job(job_id).await {
-                    drop(rt);
-                    event_bus.publish(SchedulerEvent::JobTimedOut { job_id, run_name });
-                    if let Some(job_id) = retry {
-                        event_bus.publish(SchedulerEvent::JobSubmitted { job_id });
+            match rt.active_lifecycles.get(&job_id) {
+                Some(ActiveLifecycle::Draining(_)) => {
+                    rt.active_lifecycles.remove(&job_id);
+                    if let Some(retry) = rt.timeout_job(job_id).await {
+                        drop(rt);
+                        event_bus.publish(SchedulerEvent::JobTimedOut { job_id, run_name });
+                        if let Some(job_id) = retry {
+                            event_bus.publish(SchedulerEvent::JobSubmitted { job_id });
+                        }
                     }
+                    continue;
                 }
-                continue;
-            }
-            if !rt.terminating.insert(job_id) {
-                continue;
+                Some(_) => continue,
+                None => {
+                    rt.active_lifecycles
+                        .insert(job_id, ActiveLifecycle::Terminating);
+                }
             }
             (run_name, rt.executor())
         };
@@ -490,7 +495,9 @@ pub(super) async fn timeout_monitor_task(state: SharedState, event_bus: Arc<Even
         .await;
 
         let mut rt = state.write().await;
-        rt.terminating.remove(&job_id);
+        if rt.is_terminating(job_id) {
+            rt.active_lifecycles.remove(&job_id);
+        }
         rt.deadlines_changed.notify_one();
         let still_running = rt
             .get_job(job_id)
@@ -502,9 +509,8 @@ pub(super) async fn timeout_monitor_task(state: SharedState, event_bus: Arc<Even
         let outcome = match terminated {
             Ok(Ok(Some(exited))) => {
                 if still_running {
-                    rt.timing_out.insert(job_id, Some(exited));
-                } else {
-                    rt.timing_out.remove(&job_id);
+                    rt.active_lifecycles
+                        .insert(job_id, ActiveLifecycle::Draining(exited));
                 }
                 continue;
             }
@@ -515,14 +521,12 @@ pub(super) async fn timeout_monitor_task(state: SharedState, event_bus: Arc<Even
         if let Err(error) = outcome {
             tracing::error!(job_id, %error, "Could not confirm timeout, retaining allocation");
             if still_running {
-                rt.timing_out.insert(job_id, None);
-            } else {
-                rt.timing_out.remove(&job_id);
+                rt.active_lifecycles
+                    .insert(job_id, ActiveLifecycle::StopFailed);
             }
             continue;
         }
         if still_running {
-            rt.timing_out.remove(&job_id);
             if let Some(retry) = rt.timeout_job(job_id).await {
                 drop(rt);
                 event_bus.publish(SchedulerEvent::JobTimedOut { job_id, run_name });
@@ -530,8 +534,6 @@ pub(super) async fn timeout_monitor_task(state: SharedState, event_bus: Arc<Even
                     event_bus.publish(SchedulerEvent::JobSubmitted { job_id });
                 }
             }
-        } else {
-            rt.timing_out.remove(&job_id);
         }
     }
 }
@@ -684,9 +686,9 @@ mod tests {
         let events = Arc::new(EventBus::new(8));
         let monitor = tokio::spawn(timeout_monitor_task(state.clone(), events.clone()));
         attempted.notified().await;
-        // Wait for the off-lock failed stop to finish and record `timing_out[id] = None`.
+        // Wait for the off-lock failed stop to finish and record `ActiveLifecycle::StopFailed`.
         tokio::time::timeout(Duration::from_secs(3), async {
-            while state.read().await.terminating.contains(&id) {
+            while state.read().await.is_terminating(id) {
                 tokio::task::yield_now().await;
             }
         })
@@ -708,7 +710,7 @@ mod tests {
         monitor.abort();
         let rt = state.read().await;
         assert_eq!(rt.get_job(id).unwrap().state, JobState::Timeout);
-        assert!(rt.timing_out.is_empty() && rt.get_job(id + 1).is_none());
+        assert!(rt.active_lifecycles.is_empty() && rt.get_job(id + 1).is_none());
     }
 
     #[test]
@@ -917,7 +919,9 @@ mod tests {
                 .build(),
         );
         assert_eq!(runtime.scheduler.prepare_jobs_for_execution().len(), 1);
-        runtime.terminating.insert(job_id);
+        runtime
+            .active_lifecycles
+            .insert(job_id, ActiveLifecycle::Terminating);
         let state = Arc::new(RwLock::new(runtime));
         let events = Arc::new(EventBus::new(8));
 

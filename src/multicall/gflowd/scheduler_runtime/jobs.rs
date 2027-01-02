@@ -328,13 +328,14 @@ impl SchedulerRuntime {
     // A runner result or tmux callback can arrive before the rest of its
     // process group exits. Only the timeout monitor can settle that group.
     fn can_settle(&mut self, job_id: u32) -> bool {
-        if self.terminating.contains(&job_id)
-            || matches!(self.timing_out.get(&job_id), Some(Some(_)))
-        {
-            return false;
+        match self.active_lifecycles.get(&job_id) {
+            Some(ActiveLifecycle::Terminating | ActiveLifecycle::Draining(_)) => false,
+            Some(ActiveLifecycle::StopFailed) => {
+                self.active_lifecycles.remove(&job_id);
+                true
+            }
+            Some(ActiveLifecycle::Dispatching) | None => true,
         }
-        self.timing_out.remove(&job_id);
-        true
     }
 
     pub async fn finish_job(&mut self, job_id: u32) -> bool {
@@ -347,7 +348,7 @@ impl SchedulerRuntime {
             // Fetch the job *after* the transition so the executor sees the
             // terminal state (tmux: auto-close the session on Finished).
             // A launch in flight owns cleanup until it returns.
-            if !self.dispatching.contains(&job_id) {
+            if !self.is_dispatching(job_id) {
                 if let Some(job) = self.scheduler.get_job(job_id) {
                     self.schedule_executor_cleanup(job);
                 }
@@ -361,7 +362,7 @@ impl SchedulerRuntime {
             return None;
         }
         let result = self.finalize_job_with_retry(job_id, JobState::Failed).await;
-        if result.is_some() && !self.dispatching.contains(&job_id) {
+        if result.is_some() && !self.is_dispatching(job_id) {
             if let Some(job) = self.scheduler.get_job(job_id) {
                 self.schedule_executor_cleanup(job);
             }
@@ -376,7 +377,7 @@ impl SchedulerRuntime {
         let result = self.scheduler.fail_job(job_id);
         if result {
             self.mark_dirty();
-            if !self.dispatching.contains(&job_id) {
+            if !self.is_dispatching(job_id) {
                 if let Some(job) = self.scheduler.get_job(job_id) {
                     self.schedule_executor_cleanup(job);
                 }
@@ -389,7 +390,7 @@ impl SchedulerRuntime {
         let result = self
             .finalize_job_with_retry(job_id, JobState::Timeout)
             .await;
-        if result.is_some() && !self.dispatching.contains(&job_id) {
+        if result.is_some() && !self.is_dispatching(job_id) {
             if let Some(job) = self.scheduler.get_job(job_id) {
                 self.schedule_executor_cleanup(job);
             }
@@ -416,7 +417,7 @@ impl SchedulerRuntime {
             // If the job was running, terminate its execution (process executor:
             // SIGTERM the process group; tmux: send Ctrl-C), then clean up. A
             // launch in flight owns these side effects after it finishes.
-            if was_running && !self.dispatching.contains(&job_id) {
+            if was_running && !self.is_dispatching(job_id) {
                 let job = self.scheduler.get_job(job_id);
                 let run_name = job
                     .as_ref()

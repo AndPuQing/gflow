@@ -62,6 +62,21 @@ impl Executor for ArcExecutorWrapper {
     }
 }
 
+/// Mutually-exclusive in-flight execution or termination phase for a
+/// personal-mode job.
+pub(super) enum ActiveLifecycle {
+    /// Synchronous `executor.execute` is running off-lock; lifecycle side
+    /// effects are deferred until launch completion.
+    Dispatching,
+    /// Synchronous `executor.terminate_tracked` is running off-lock.
+    Terminating,
+    /// Process group received a stop signal and is draining.
+    Draining(gflow::core::executor::ExitCheck),
+    /// Timeout stop failed; keep allocation until a real exit report or
+    /// explicit intervention.
+    StopFailed,
+}
+
 /// Runtime adapter for Scheduler with system integration
 pub struct SchedulerRuntime {
     scheduler: Scheduler,
@@ -74,9 +89,8 @@ pub struct SchedulerRuntime {
     last_applied_gpu_sample: u64,
     last_gpu_observations: Option<gpu::GpuObservations>,
     deadlines_changed: Arc<tokio::sync::Notify>,
-    // Personal executors may still be draining a process group. A failed
-    // stop has no check and awaits an exit report or explicit intervention.
-    timing_out: HashMap<u32, Option<gflow::core::executor::ExitCheck>>,
+    /// Mutually-exclusive in-flight launch/stop state for personal-mode jobs.
+    active_lifecycles: HashMap<u32, ActiveLifecycle>,
     #[cfg(target_os = "linux")]
     lease_links: HashMap<u32, shared::LeaseLink>,
     #[cfg(target_os = "linux")]
@@ -86,14 +100,6 @@ pub struct SchedulerRuntime {
     #[cfg(target_os = "linux")]
     pending_stop_notifications: HashMap<u32, u64>,
     executor: Arc<dyn Executor>,
-    /// Personal jobs whose synchronous executor launch is currently running on
-    /// a blocking thread. Their lifecycle side effects are deferred to the
-    /// launch completion path so no global lock is held while launching.
-    dispatching: HashSet<u32>,
-    /// Personal jobs whose timeout stop request is running on a blocking
-    /// thread; deadline handling waits for that probe instead of holding the
-    /// scheduler lock across executor FFI.
-    terminating: HashSet<u32>,
     dirty: bool, // Tracks if state has changed since last save
     dirty_generation: u64,
     last_saved_generation: u64,
@@ -230,7 +236,7 @@ impl SchedulerRuntime {
             last_applied_gpu_sample: 0,
             last_gpu_observations: None,
             deadlines_changed: Arc::new(tokio::sync::Notify::new()),
-            timing_out: HashMap::new(),
+            active_lifecycles: HashMap::new(),
             #[cfg(target_os = "linux")]
             lease_links: HashMap::new(),
             #[cfg(target_os = "linux")]
@@ -238,8 +244,6 @@ impl SchedulerRuntime {
             #[cfg(target_os = "linux")]
             pending_stop_notifications: HashMap::new(),
             executor: executor_arc,
-            dispatching: HashSet::new(),
-            terminating: HashSet::new(),
             dirty: false,
             dirty_generation: 0,
             last_saved_generation: 0,
@@ -263,6 +267,27 @@ impl SchedulerRuntime {
         runtime.load_state();
         runtime.init_journal();
         Ok(runtime)
+    }
+
+    pub(super) fn is_dispatching(&self, job_id: u32) -> bool {
+        matches!(
+            self.active_lifecycles.get(&job_id),
+            Some(ActiveLifecycle::Dispatching)
+        )
+    }
+
+    pub(super) fn is_terminating(&self, job_id: u32) -> bool {
+        matches!(
+            self.active_lifecycles.get(&job_id),
+            Some(ActiveLifecycle::Terminating)
+        )
+    }
+
+    pub(super) fn is_stop_failed(&self, job_id: u32) -> bool {
+        matches!(
+            self.active_lifecycles.get(&job_id),
+            Some(ActiveLifecycle::StopFailed)
+        )
     }
 
     pub(super) fn configure_off_hours(&mut self, config: &gflow::config::Config) -> Result<()> {

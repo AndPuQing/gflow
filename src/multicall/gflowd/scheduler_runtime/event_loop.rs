@@ -298,8 +298,7 @@ pub(super) async fn trigger_scheduling(
     for job in &jobs_to_execute {
         let launch_plan = {
             let state_guard = state.read().await;
-            if state_guard.timing_out.contains_key(&job.id)
-                || !state_guard.dispatching.contains(&job.id)
+            if !state_guard.is_dispatching(job.id)
                 || !state_guard
                     .scheduler
                     .get_job_runtime(job.id)
@@ -325,7 +324,9 @@ pub(super) async fn trigger_scheduling(
         };
         if let Err(reason) = admission_result {
             let mut state_guard = state.write().await;
-            state_guard.dispatching.remove(&job.id);
+            if state_guard.is_dispatching(job.id) {
+                state_guard.active_lifecycles.remove(&job.id);
+            }
             state_guard.deadlines_changed.notify_one();
             if state_guard.scheduler.defer_gpu_dispatch(job.id, reason) {
                 state_guard.retry_gpu_admission = true;
@@ -340,8 +341,7 @@ pub(super) async fn trigger_scheduling(
 
         let still_ready = {
             let state_guard = state.read().await;
-            !state_guard.timing_out.contains_key(&job.id)
-                && state_guard.dispatching.contains(&job.id)
+            state_guard.is_dispatching(job.id)
                 && state_guard
                     .scheduler
                     .get_job_runtime(job.id)
@@ -360,7 +360,9 @@ pub(super) async fn trigger_scheduling(
             Ok(()) => {
                 let cleanup = {
                     let mut state_guard = state.write().await;
-                    state_guard.dispatching.remove(&job.id);
+                    if state_guard.is_dispatching(job.id) {
+                        state_guard.active_lifecycles.remove(&job.id);
+                    }
                     state_guard.deadlines_changed.notify_one();
                     let current_job = state_guard.get_job(job.id);
                     let current_state = current_job.as_ref().map(|job| job.state);
@@ -394,7 +396,9 @@ pub(super) async fn trigger_scheduling(
                         failed_dispatches.push(job.id);
                         None
                     } else {
-                        state_guard.dispatching.remove(&job.id);
+                        if state_guard.is_dispatching(job.id) {
+                            state_guard.active_lifecycles.remove(&job.id);
+                        }
                         state_guard.deadlines_changed.notify_one();
                         let cleanup_job = current_job.unwrap_or_else(|| job.clone());
                         let terminate = cleanup_job.state != JobState::Finished;
@@ -420,23 +424,28 @@ pub(super) async fn trigger_scheduling(
         {
             let mut state_guard = state.write().await;
             for job_id in failed_dispatches {
-                state_guard.dispatching.remove(&job_id);
                 state_guard.deadlines_changed.notify_one();
-                // The deadline may have elapsed after allocation but before
-                // this launch. We know this payload was never started.
-                if !state_guard.terminating.contains(&job_id)
-                    && state_guard.timing_out.remove(&job_id).is_some()
-                {
-                    if state_guard.timeout_job(job_id).await.is_some() {
-                        dirty = true;
-                        failed_jobs.push(SchedulerEvent::JobTimedOut {
-                            job_id,
-                            run_name: state_guard
-                                .get_job(job_id)
-                                .and_then(|job| job.run_name.map(|s| s.to_string())),
-                        });
+                match state_guard.active_lifecycles.get(&job_id) {
+                    Some(ActiveLifecycle::Terminating) => continue,
+                    Some(ActiveLifecycle::Draining(_) | ActiveLifecycle::StopFailed) => {
+                        // The deadline may have elapsed after allocation but before
+                        // this launch. We know this payload was never started.
+                        state_guard.active_lifecycles.remove(&job_id);
+                        if state_guard.timeout_job(job_id).await.is_some() {
+                            dirty = true;
+                            failed_jobs.push(SchedulerEvent::JobTimedOut {
+                                job_id,
+                                run_name: state_guard
+                                    .get_job(job_id)
+                                    .and_then(|job| job.run_name.map(|s| s.to_string())),
+                            });
+                        }
+                        continue;
                     }
-                    continue;
+                    Some(ActiveLifecycle::Dispatching) => {
+                        state_guard.active_lifecycles.remove(&job_id);
+                    }
+                    None => {}
                 }
                 let Some(rt) = state_guard.scheduler.get_job_runtime_mut(job_id) else {
                     continue;
@@ -495,7 +504,9 @@ fn prepare_jobs_under_lock(state_guard: &mut SchedulerRuntime) -> Vec<Job> {
             state_guard.reconcile_gpu_slots();
         }
         for job in &jobs {
-            state_guard.dispatching.insert(job.id);
+            state_guard
+                .active_lifecycles
+                .insert(job.id, ActiveLifecycle::Dispatching);
         }
         // prepare_jobs_for_execution mutates job state/resources, so we must persist
         state_guard.mark_dirty();
@@ -748,9 +759,9 @@ mod tests {
         let mut rt = state.write().await;
         assert!(rx.is_empty());
         assert!(
-            rt.timing_out.is_empty(),
-            "timing_out keys: {:?}",
-            rt.timing_out.keys().collect::<Vec<_>>()
+            rt.active_lifecycles.is_empty(),
+            "active_lifecycles keys: {:?}",
+            rt.active_lifecycles.keys().collect::<Vec<_>>()
         );
         assert_eq!(rt.get_job(1).unwrap().state, JobState::Timeout);
         assert_eq!(rt.scheduler.prepare_jobs_for_execution()[0].id, head);
