@@ -1,22 +1,14 @@
 use super::Client;
-use anyhow::{anyhow, Context};
 
 impl Client {
     /// List quota subjects with effective limits and current usage.
     pub async fn list_quotas(&self) -> anyhow::Result<serde_json::Value> {
-        let response = self
-            .send(self.client.get(format!("{}/quotas", self.base_url)))
-            .await?;
-
-        if !response.status().is_success() {
-            let error_msg = Self::extract_error_message(response).await;
-            return Err(anyhow!("Failed to list quotas: {}", error_msg));
-        }
-
-        response
-            .json()
-            .await
-            .context("Failed to parse quota response")
+        self.send_json(
+            self.client.get(format!("{}/quotas", self.base_url)),
+            "list quotas",
+            "Failed to parse quota response",
+        )
+        .await
     }
 
     /// Merge a runtime quota override (persisted by the daemon).
@@ -32,20 +24,13 @@ impl Client {
             "limits": limits,
         });
 
-        let response = self
-            .send(
-                self.client
-                    .put(format!("{}/quotas", self.base_url))
-                    .json(&request_body),
-            )
-            .await?;
-
-        if !response.status().is_success() {
-            let error_msg = Self::extract_error_message(response).await;
-            return Err(anyhow!("Failed to set quota: {}", error_msg));
-        }
-
-        Ok(())
+        self.send_expect_success(
+            self.client
+                .put(format!("{}/quotas", self.base_url))
+                .json(&request_body),
+            "set quota",
+        )
+        .await
     }
 
     /// Remove a runtime quota override entry.
@@ -55,13 +40,7 @@ impl Client {
             url.push_str(&format!("&name={}", name));
         }
 
-        let response = self.send(self.client.delete(url)).await?;
-
-        if !response.status().is_success() {
-            let error_msg = Self::extract_error_message(response).await;
-            return Err(anyhow!("Failed to remove quota: {}", error_msg));
-        }
-
-        Ok(())
+        self.send_expect_success(self.client.delete(url), "remove quota")
+            .await
     }
 }

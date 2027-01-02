@@ -1,6 +1,5 @@
 use super::Client;
-use anyhow::{anyhow, Context};
-use reqwest::StatusCode;
+use anyhow::Context;
 
 impl Client {
     /// Create a GPU reservation
@@ -19,7 +18,6 @@ impl Client {
             "duration_secs": duration_secs,
         });
 
-        // Add gpu_count or gpu_indices based on spec type
         match gpu_spec {
             GpuSpec::Count(count) => {
                 request_body["gpu_count"] = serde_json::json!(count);
@@ -29,23 +27,15 @@ impl Client {
             }
         }
 
-        let response = self
-            .send(
+        let result: serde_json::Value = self
+            .send_json(
                 self.client
                     .post(format!("{}/reservations", self.base_url))
                     .json(&request_body),
+                "create reservation",
+                "Failed to parse response json",
             )
             .await?;
-
-        if !response.status().is_success() {
-            let error_msg = Self::extract_error_message(response).await;
-            return Err(anyhow!("Failed to create reservation: {}", error_msg));
-        }
-
-        let result: serde_json::Value = response
-            .json()
-            .await
-            .context("Failed to parse response json")?;
 
         let reservation_id = result
             .get("reservation_id")
@@ -81,19 +71,12 @@ impl Client {
             url.push_str(&query_params.join("&"));
         }
 
-        let response = self.send(self.client.get(&url)).await?;
-
-        if !response.status().is_success() {
-            let error_msg = Self::extract_error_message(response).await;
-            return Err(anyhow!("Failed to list reservations: {}", error_msg));
-        }
-
-        let reservations = response
-            .json()
-            .await
-            .context("Failed to parse response json")?;
-
-        Ok(reservations)
+        self.send_json(
+            self.client.get(&url),
+            "list reservations",
+            "Failed to parse response json",
+        )
+        .await
     }
 
     /// Get a specific GPU reservation by ID
@@ -101,44 +84,21 @@ impl Client {
         &self,
         id: u32,
     ) -> anyhow::Result<Option<crate::core::reservation::GpuReservation>> {
-        let response = self
-            .send(
-                self.client
-                    .get(format!("{}/reservations/{}", self.base_url, id)),
-            )
-            .await?;
-
-        if response.status() == StatusCode::NOT_FOUND {
-            return Ok(None);
-        }
-
-        if !response.status().is_success() {
-            let error_msg = Self::extract_error_message(response).await;
-            return Err(anyhow!("Failed to get reservation: {}", error_msg));
-        }
-
-        let reservation = response
-            .json()
-            .await
-            .context("Failed to parse response json")?;
-
-        Ok(Some(reservation))
+        self.get_optional_json(
+            format!("{}/reservations/{}", self.base_url, id),
+            "get reservation",
+            "Failed to parse response json",
+        )
+        .await
     }
 
     /// Cancel a GPU reservation
     pub async fn cancel_reservation(&self, id: u32) -> anyhow::Result<()> {
-        let response = self
-            .send(
-                self.client
-                    .delete(format!("{}/reservations/{}", self.base_url, id)),
-            )
-            .await?;
-
-        if !response.status().is_success() {
-            let error_msg = Self::extract_error_message(response).await;
-            return Err(anyhow!("Failed to cancel reservation: {}", error_msg));
-        }
-
-        Ok(())
+        self.send_expect_success(
+            self.client
+                .delete(format!("{}/reservations/{}", self.base_url, id)),
+            "cancel reservation",
+        )
+        .await
     }
 }

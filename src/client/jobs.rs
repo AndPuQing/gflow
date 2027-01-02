@@ -125,24 +125,14 @@ impl Client {
                 .pop()
                 .context("Missing shared job response");
         }
-        let response = self
-            .send(
-                self.client
-                    .post(format!("{}/jobs", self.base_url))
-                    .json(&job),
-            )
-            .await?;
-
-        // Check if the response is successful
-        if !response.status().is_success() {
-            let error_msg = Self::extract_error_message(response).await;
-            return Err(anyhow::anyhow!("Failed to add job: {}", error_msg));
-        }
-
-        response
-            .json()
-            .await
-            .context("Failed to parse response json")
+        self.send_json(
+            self.client
+                .post(format!("{}/jobs", self.base_url))
+                .json(&job),
+            "add job",
+            "Failed to parse response json",
+        )
+        .await
     }
 
     /// Submit multiple jobs in a batch
@@ -162,24 +152,14 @@ impl Client {
             }
             return Ok(ids);
         }
-        let response = self
-            .send(
-                self.client
-                    .post(format!("{}/jobs/batch", self.base_url))
-                    .json(&jobs),
-            )
-            .await?;
-
-        // Check if the response is successful
-        if !response.status().is_success() {
-            let error_msg = Self::extract_error_message(response).await;
-            return Err(anyhow::anyhow!("Failed to add batch jobs: {}", error_msg));
-        }
-
-        response
-            .json()
-            .await
-            .context("Failed to parse batch response json")
+        self.send_json(
+            self.client
+                .post(format!("{}/jobs/batch", self.base_url))
+                .json(&jobs),
+            "add batch jobs",
+            "Failed to parse batch response json",
+        )
+        .await
     }
 
     pub async fn finish_job(&self, job_id: u32) -> anyhow::Result<()> {
@@ -253,25 +233,14 @@ impl Client {
     ) -> anyhow::Result<UpdateJobResponse> {
         tracing::debug!("Updating job {job_id}");
 
-        let response = self
-            .send(
-                self.client
-                    .patch(format!("{}/jobs/{}", self.base_url, job_id))
-                    .json(&request),
-            )
-            .await?;
-
-        if !response.status().is_success() {
-            let error_msg = Self::extract_error_message(response).await;
-            return Err(anyhow!("Failed to update job: {}", error_msg));
-        }
-
-        let result: UpdateJobResponse = response
-            .json()
-            .await
-            .context("Failed to parse update job response")?;
-
-        Ok(result)
+        self.send_json(
+            self.client
+                .patch(format!("{}/jobs/{}", self.base_url, job_id))
+                .json(&request),
+            "update job",
+            "Failed to parse update job response",
+        )
+        .await
     }
 
     pub async fn get_job_log_path(&self, job_id: u32) -> anyhow::Result<Option<String>> {
@@ -318,26 +287,15 @@ impl Client {
             shorthand,
             username
         );
-        let response = self
-            .send(
+        let result: serde_json::Value = self
+            .send_json(
                 self.client
                     .get(format!("{}/jobs/resolve-dependency", self.base_url))
                     .query(&[("username", username), ("shorthand", shorthand)]),
+                "resolve dependency",
+                "Failed to parse response json",
             )
             .await?;
-
-        if !response.status().is_success() {
-            let error_msg = Self::extract_error_message(response).await;
-            return Err(anyhow::anyhow!(
-                "Failed to resolve dependency: {}",
-                error_msg
-            ));
-        }
-
-        let result: serde_json::Value = response
-            .json()
-            .await
-            .context("Failed to parse response json")?;
 
         let job_id = result
             .get("job_id")
@@ -363,29 +321,18 @@ impl Client {
             "max_concurrent": max_concurrent
         });
 
-        let response = self
-            .send(
+        let result: serde_json::Value = self
+            .send_json(
                 self.client
                     .post(format!(
                         "{}/groups/{}/max-concurrency",
                         self.base_url, group_id
                     ))
                     .json(&request_body),
+                "set group max_concurrency",
+                "Failed to parse response json",
             )
             .await?;
-
-        if !response.status().is_success() {
-            let error_msg = Self::extract_error_message(response).await;
-            return Err(anyhow!(
-                "Failed to set group max_concurrency: {}",
-                error_msg
-            ));
-        }
-
-        let result: serde_json::Value = response
-            .json()
-            .await
-            .context("Failed to parse response json")?;
 
         let updated_jobs = result
             .get("updated_jobs")

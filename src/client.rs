@@ -17,9 +17,9 @@ pub use types::{
 use crate::core::job::Job;
 #[cfg(target_os = "linux")]
 use crate::multicall::shared::{self, Queue};
-use anyhow::anyhow;
+use anyhow::{anyhow, Context};
 use reqwest::{Client as ReqwestClient, StatusCode};
-use serde::Serialize;
+use serde::{de::DeserializeOwned, Serialize};
 use std::time::Duration;
 
 #[derive(Debug, Clone)]
@@ -162,6 +162,54 @@ impl Client {
         }
 
         error_body
+    }
+
+    async fn send_expect_success(
+        &self,
+        request: reqwest::RequestBuilder,
+        action: &str,
+    ) -> anyhow::Result<()> {
+        let response = self.send(request).await?;
+        if !response.status().is_success() {
+            let error_msg = Self::extract_error_message(response).await;
+            return Err(anyhow!("Failed to {action}: {error_msg}"));
+        }
+        Ok(())
+    }
+
+    async fn send_json<T: DeserializeOwned>(
+        &self,
+        request: reqwest::RequestBuilder,
+        action: &str,
+        parse_context: &str,
+    ) -> anyhow::Result<T> {
+        let response = self.send(request).await?;
+        if !response.status().is_success() {
+            let error_msg = Self::extract_error_message(response).await;
+            return Err(anyhow!("Failed to {action}: {error_msg}"));
+        }
+        response.json().await.context(parse_context.to_string())
+    }
+
+    async fn get_optional_json<T: DeserializeOwned>(
+        &self,
+        path: String,
+        action: &str,
+        parse_context: &str,
+    ) -> anyhow::Result<Option<T>> {
+        let response = self.send(self.client.get(path)).await?;
+        if response.status() == StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        if !response.status().is_success() {
+            let error_msg = Self::extract_error_message(response).await;
+            return Err(anyhow!("Failed to {action}: {error_msg}"));
+        }
+        response
+            .json()
+            .await
+            .context(parse_context.to_string())
+            .map(Some)
     }
 
     async fn post_expect_success(&self, path: String, action: &str) -> anyhow::Result<()> {
