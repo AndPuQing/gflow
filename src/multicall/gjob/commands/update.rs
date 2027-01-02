@@ -198,9 +198,10 @@ pub async fn handle_update(
                     print_field!("UpdatedFields", "{}", response.updated_fields.join(", "));
                 }
             }
-            Err(e) => {
-                eprintln!("Error updating job {}: {}", job_id, e);
+            Err(e) if client.is_shared() => {
+                return Err(e.context(format!("Cannot update job {job_id}")))
             }
+            Err(e) => eprintln!("Error updating job {}: {}", job_id, e),
         }
     }
 

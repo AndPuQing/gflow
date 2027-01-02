@@ -33,12 +33,12 @@ gqueue -f JOBID,COMMAND:60           # cap any field's width (:0 = no truncation
 gqueue -t
 ```
 
-Example `gqueue -t` output:
+Example `gqueue -a -t` output:
 ```
 JOBID  NAME   ST  TIME      NODES  NODELIST(REASON)
 1      prep   CD  00:02:15  0      -
-├─2    train  R   00:10:03  1      0
-└─3    eval   PD  -         0      (WaitingForDependency)
+└─2    train  R   00:10:03  1      0
+  └─3  eval   PD  -         0      (After #2)
 ```
 
 ## Submit Jobs (`gbatch`)

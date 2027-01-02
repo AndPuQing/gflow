@@ -82,16 +82,21 @@ Jobs in certain states have an associated reason that provides more context:
 
 | State | Reason | Description |
 |-------|--------|-------------|
-| Queued | `WaitingForDependency` | Job is waiting for parent jobs to finish |
-| Queued | `WaitingForGpu` (`Resources`) | Job is waiting for available GPUs |
-| Queued | `WaitingForMemory` (`Resources`) | Job is waiting for available host memory |
-| Queued | `WaitingForResources` | Job is waiting for other scheduler-managed resources/limits |
-| Hold | `JobHeldUser` | Job was put on hold by user request |
+| Queued | `After #41` | Waiting for job 41 to succeed |
+| Queued | `1 GPU short` | One more eligible GPU is needed |
+| Queued | `Exceeds 2 GPUs` | The request exceeds the two enabled GPUs |
+| Queued | `May delay #42` | Starting now could delay multi-GPU job 42 |
+| Queued | `Reserved GPUs` / `Hits reservation` | An active booking restricts access or the job overlaps a future booking |
+| Queued | `RAM short` / `VRAM short` | Insufficient host RAM or per-GPU memory |
+| Queued | `Group limit` / `Quota reached` | A concurrency limit or quota blocks the job |
+| Queued | `Runner offline` | The submitting user's runner is disconnected |
+| Queued | `GPU check error` | The scheduler could not verify GPU state |
+| Hold | `Held` | Job was put on hold |
 | Cancelled | `CancelledByUser` | User explicitly cancelled the job |
 | Cancelled | `DependencyFailed:<job_id>` | Job was auto-cancelled because job `<job_id>` failed |
 | Cancelled | `SystemError:<msg>` | Job was cancelled due to a system error |
 
-View the reason with `gjob show <job_id>` or `gqueue -f JOBID,ST,REASON`.
+View the reason with `gjob show <job_id>` or `gqueue`.
 
 ## Status Checking Workflow
 
@@ -102,13 +107,13 @@ The following diagram shows a simplified check -> action -> recheck loop:
 showToolbar: true
 ---
 flowchart TD
-    Check([Run gqueue -f JOBID,ST,REASON]) --> State{State?}
+    Check([Run gqueue]) --> State{State?}
 
     State -->|Queued| QueuedReason{Reason?}
-    QueuedReason -->|WaitingForDependency| Dep[Check parent jobs<br/>gqueue -t]
-    QueuedReason -->|WaitingForGpu| GpuRes[Check GPU availability<br/>ginfo]
-    QueuedReason -->|WaitingForMemory| MemRes["Check host memory pressure<br/>gqueue --format 'JOBID,NAME,ST,MEMORY,NODELIST(REASON)'"]
-    QueuedReason -->|WaitingForResources| Res[Check reservations/group limits<br/>ginfo]
+    QueuedReason -->|Dependencies| Dep[Check parent jobs<br/>gqueue -t]
+    QueuedReason -->|GPU shortage| GpuRes[Check GPU availability<br/>ginfo]
+    QueuedReason -->|RAM short| MemRes["Check host memory pressure<br/>gqueue --format 'JOBID,NAME,ST,MEMORY,NODELIST(REASON)'"]
+    QueuedReason -->|Reservations or limits| Res[Check reservations/group limits<br/>ginfo]
     Dep --> Recheck([Recheck later])
     Res --> Recheck
 

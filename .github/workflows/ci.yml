@@ -44,8 +44,28 @@ jobs:
             - name: Install Rust toolchain
               uses: dtolnay/rust-toolchain@stable
             - uses: Swatinem/rust-cache@v2
+            - name: Run tests and check developer environment isolation
+              if: runner.os == 'Linux'
+              run: tests/check-isolation.sh
             - name: Run tests
+              if: runner.os != 'Linux'
               run: cargo test --locked --all-features --workspace
+
+    shared-queue:
+        name: Linux multi-user integration
+        runs-on: ubuntu-26.04
+        timeout-minutes: 30
+        steps:
+            - name: Checkout repository
+              uses: actions/checkout@v7
+              with:
+                  persist-credentials: false
+            - name: Install Rust toolchain
+              uses: dtolnay/rust-toolchain@stable
+            - uses: Swatinem/rust-cache@v2
+            - uses: astral-sh/setup-uv@v10.4.2
+            - name: Test separate uv installs and GPU leases in a disposable container
+              run: tests/shared/run.sh
 
     rustfmt:
         name: Rustfmt

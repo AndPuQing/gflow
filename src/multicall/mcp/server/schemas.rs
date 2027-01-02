@@ -263,6 +263,8 @@ pub(super) struct TriageJobOutput {
     pub job_id: u32,
     pub state: String,
     pub reason: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scheduling: Option<Box<gflow::core::job::scheduling::Scheduling>>,
     pub requested_gpus: u32,
     pub gpu_ids: Option<Vec<u32>>,
     pub runtime_secs: Option<f64>,

@@ -222,38 +222,35 @@ pub fn send_ctrl_c(name: &str) -> anyhow::Result<()> {
 /// background commands with SIGINT ignored, so C-c alone does not stop them.
 /// Returns `None` when the pane shell itself is in the foreground (no job command runs).
 pub fn foreground_job_pgid(name: &str) -> Option<i32> {
+    try_foreground_job_pgid(name).ok().flatten()
+}
+
+/// Timeouts must distinguish an idle pane from a failed process lookup.
+pub(crate) fn try_foreground_job_pgid(name: &str) -> anyhow::Result<Option<i32>> {
     let target = exact_pane_target(name);
     let output = std::process::Command::new("tmux")
         .args(["display-message", "-p", "-t", &target, "#{pane_pid}"])
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    let pane_pid: i32 = String::from_utf8_lossy(&output.stdout)
-        .trim()
-        .parse()
-        .ok()?;
+        .output()?;
+    anyhow::ensure!(output.status.success(), "Cannot query tmux pane for {name}");
+    let pane_pid: i32 = std::str::from_utf8(&output.stdout)?.trim().parse()?;
 
     // tpgid is the foreground process group of the process's terminal (Linux and macOS ps).
     let output = std::process::Command::new("ps")
         .args(["-o", "tpgid=", "-p", &pane_pid.to_string()])
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    let pgid: i32 = String::from_utf8_lossy(&output.stdout)
-        .trim()
-        .parse()
-        .ok()?;
+        .output()?;
+    anyhow::ensure!(
+        output.status.success(),
+        "Cannot query foreground group for {name}"
+    );
+    let pgid: i32 = std::str::from_utf8(&output.stdout)?.trim().parse()?;
 
     // Never give the pane shell's group or our own group.
     let own_pgid = unsafe { libc::getpgrp() };
-    if pgid <= 1 || pgid == pane_pid || pgid == own_pgid {
-        return None;
-    }
-    Some(pgid)
+    anyhow::ensure!(
+        pgid > 1 && pgid != own_pgid,
+        "Invalid foreground group for {name}"
+    );
+    Ok((pgid != pane_pid).then_some(pgid))
 }
 
 /// Disable pipe-pane for a session (standalone function)
@@ -440,24 +437,13 @@ pub fn attach_to_session(name: &str) -> anyhow::Result<()> {
 mod tests {
     use std::process::Command;
     use std::time::{SystemTime, UNIX_EPOCH};
-    use tmux_interface::{KillSession, NewSession, Tmux};
+    use tmux_interface::{NewSession, Tmux};
 
     use super::*;
 
     #[test]
     fn test_tmux_session() {
-        // Skip test if tmux is not usable (not just installed, but actually functional).
-        // `tmux start-server` will fail in sandboxes where tmux can't connect/spawn.
-        let tmux_usable = Command::new("tmux")
-            .arg("start-server")
-            .output()
-            .map(|output| output.status.success())
-            .unwrap_or(false);
-
-        if !tmux_usable {
-            eprintln!(
-                "Skipping test_tmux_session: tmux not usable (not installed or can't connect)"
-            );
+        if !crate::test_support::enter_with_tmux(&mut Command::new("tmux")) {
             return;
         }
 
@@ -477,16 +463,7 @@ mod tests {
 
     #[test]
     fn test_tmux_session_create_reports_duplicate_session() {
-        let tmux_usable = Command::new("tmux")
-            .arg("start-server")
-            .output()
-            .map(|output| output.status.success())
-            .unwrap_or(false);
-
-        if !tmux_usable {
-            eprintln!(
-                "Skipping test_tmux_session_create_reports_duplicate_session: tmux not usable"
-            );
+        if !crate::test_support::enter_with_tmux(&mut Command::new("tmux")) {
             return;
         }
 
@@ -519,14 +496,7 @@ mod tests {
 
     #[test]
     fn test_kill_sessions_batch_over_tmux_argc_limit() {
-        let tmux_usable = Command::new("tmux")
-            .arg("start-server")
-            .output()
-            .map(|output| output.status.success())
-            .unwrap_or(false);
-
-        if !tmux_usable {
-            eprintln!("Skipping test_kill_sessions_batch_over_tmux_argc_limit: tmux not usable");
+        if !crate::test_support::enter_with_tmux(&mut Command::new("tmux")) {
             return;
         }
 
@@ -553,17 +523,6 @@ mod tests {
 
         let results = kill_sessions_batch(&names);
 
-        // Clean up any survivors before asserting so a failure does not leak
-        // test sessions into the user's tmux server.
-        let remaining = get_all_session_names();
-        for name in &names {
-            if remaining.contains(name) {
-                let target = exact_session_target(name);
-                let _ =
-                    Tmux::with_command(KillSession::new().target_session(target.as_str())).output();
-            }
-        }
-
         assert_eq!(results.len(), names.len());
         for (name, result) in &results {
             assert!(result.is_ok(), "session '{}' failed: {:?}", name, result);
@@ -580,14 +539,7 @@ mod tests {
 
     #[test]
     fn test_kill_session_reports_missing_session() {
-        let tmux_usable = Command::new("tmux")
-            .arg("start-server")
-            .output()
-            .map(|output| output.status.success())
-            .unwrap_or(false);
-
-        if !tmux_usable {
-            eprintln!("Skipping test_kill_session_reports_missing_session: tmux not usable");
+        if !crate::test_support::enter_with_tmux(&mut Command::new("tmux")) {
             return;
         }
 
@@ -618,16 +570,7 @@ mod tests {
     /// with two sessions whose names share a prefix.
     #[test]
     fn test_prefix_session_name_does_not_address_a_sibling() {
-        let tmux_usable = Command::new("tmux")
-            .arg("start-server")
-            .output()
-            .map(|output| output.status.success())
-            .unwrap_or(false);
-
-        if !tmux_usable {
-            eprintln!(
-                "Skipping test_prefix_session_name_does_not_address_a_sibling: tmux not usable"
-            );
+        if !crate::test_support::enter_with_tmux(&mut Command::new("tmux")) {
             return;
         }
 
@@ -682,6 +625,7 @@ mod tests {
             "the prefix sibling was reported as '{base}'"
         );
         assert!(foreground_job_pgid(&base).is_none());
+        assert!(try_foreground_job_pgid(&base).is_err());
         assert!(
             kill_session(&base).is_err(),
             "kill-session addressed the prefix sibling"

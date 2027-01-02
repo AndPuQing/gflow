@@ -11,6 +11,19 @@ gctl completion <shell>
 
 ## 命令
 
+### 共享队列管理（Linux）
+
+[共享队列](../user-guide/multi-user)的所有者和管理员可查看申请、批准或移除成员。只有所有者能任免管理员。移除前请先结束该成员的任务。
+
+```bash
+gctl members
+gctl approve alice
+gctl approve --admin alice
+gctl revoke carol
+```
+
+仅在确认失联任务的监督进程和所有子进程都已退出后，才可执行 `gctl reclaim <job_id>`。此命令不会杀进程。它要求失联超过 15 秒且 NVML 确认所有相关 GPU 空闲，随后把任务标为 `Unknown`。共享模式禁用 `gctl gpu-process` 覆盖。
+
 ### `gctl show-gpus`
 
 查看每张 GPU 的状态（包含是否被限制）。

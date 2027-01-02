@@ -3,7 +3,37 @@
 
 use super::*;
 use crate::config::{QuotaConfig, QuotaLimits};
+use crate::core::job::scheduling::{Decision, QuotaResource};
 use crate::core::quota::{QuotaScope, QuotaStatusEntry, QuotaUsage};
+
+impl QuotaLimits {
+    pub(super) fn blocker(
+        &self,
+        scope: QuotaScope,
+        used: QuotaUsage,
+        gpus: u32,
+    ) -> Option<Decision> {
+        if let Some(limit) = self.max_running_jobs.filter(|&max| used.jobs >= max) {
+            return Some(Decision::QuotaReached {
+                scope,
+                resource: QuotaResource::Jobs,
+                used: used.jobs as u64,
+                requested: 1,
+                limit: limit as u64,
+            });
+        }
+        let limit = self.max_running_gpus?;
+        (u64::from(used.gpus) + u64::from(gpus) > u64::from(limit)).then_some(
+            Decision::QuotaReached {
+                scope,
+                resource: QuotaResource::Gpus,
+                used: used.gpus.into(),
+                requested: gpus.into(),
+                limit: limit.into(),
+            },
+        )
+    }
+}
 
 impl Scheduler {
     /// Effective quotas: `gflow.toml` baseline merged with persisted runtime
@@ -79,44 +109,6 @@ impl Scheduler {
                 .and_then(|name| self.quota_overrides.projects.remove(name))
                 .is_some(),
         }
-    }
-
-    /// O(1) quota gate used by the scheduling loop: would starting a job that
-    /// requests `gpus` for `user` / `project` exceed any running quota?
-    pub(crate) fn within_quota(&self, user: &str, project: Option<&str>, gpus: u32) -> bool {
-        let effective = self.effective_quotas();
-
-        let user_limits = effective.user_limits(user);
-        let user_usage = self.quota_usage.user(user);
-        if let Some(max_jobs) = user_limits.max_running_jobs {
-            if user_usage.jobs >= max_jobs {
-                return false;
-            }
-        }
-        if let Some(max_gpus) = user_limits.max_running_gpus {
-            if user_usage.gpus + gpus > max_gpus {
-                return false;
-            }
-        }
-
-        if let Some(project_limits) = effective.project_limits(project) {
-            // `project` is `Some` whenever `project_limits` is `Some`.
-            let project_usage = project
-                .map(|p| self.quota_usage.project(p))
-                .unwrap_or_default();
-            if let Some(max_jobs) = project_limits.max_running_jobs {
-                if project_usage.jobs >= max_jobs {
-                    return false;
-                }
-            }
-            if let Some(max_gpus) = project_limits.max_running_gpus {
-                if project_usage.gpus + gpus > max_gpus {
-                    return false;
-                }
-            }
-        }
-
-        true
     }
 
     /// Count pending (Queued or Hold) jobs for a user via the user index.

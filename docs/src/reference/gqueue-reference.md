@@ -58,14 +58,28 @@ truncated first with a `…` suffix); redirected output keeps full content.
 Any field accepts a `:WIDTH` suffix in `-f` to cap its width (`COMMAND:0`
 shows it in full), which disables the automatic fitting.
 
-Example `gqueue -t` output:
+Example `gqueue -a -t` output:
 
 ```
 JOBID  NAME   ST  TIME      NODES  NODELIST(REASON)
 1      prep   CD  00:02:15  0      -
-├─2    train  R   00:10:03  1      0
-└─3    eval   PD  -         0      (WaitingForDependency)
+└─2    train  R   00:10:03  1      0
+  └─3  eval   PD  -         0      (After #2)
 ```
+
+## Scheduling reasons
+
+`(1 GPU short)` means the job needs one more eligible GPU. Queued jobs have no partial allocation.
+`(May delay #42)` means starting now could delay job 42. Use `gjob show <id>` for the evidence.
+
+Scripts can read `jobs[].scheduling.code` and `detail` in `gqueue --output json`.
+For `backfill_blocked`, `detail.blocking_job_id` identifies the protected job.
+An `available_gap_secs` of `null` means release time is unknown. Zero means no gap remains.
+The existing `reason` field stays compatible. Use `summary` only for display.
+
+`evaluated_at` uses Unix seconds. `rank.position` is the order of consideration in that pass.
+Resource limits and backfill can change launch order. The latest decision lives in memory.
+`scheduling` may be absent after a restart, after an edit, or for another user's job.
 
 ## Options
 

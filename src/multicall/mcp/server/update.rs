@@ -230,5 +230,10 @@ fn apply_update_preview(mut job: Job, request: UpdateJobRequest) -> (Job, Vec<St
         updated_fields.push("notifications".to_string());
     }
 
+    if !updated_fields.is_empty() && job.state == JobState::Queued {
+        // A preview has not been evaluated by the scheduler.
+        job.scheduling = None;
+        job.reason = None;
+    }
     (job, updated_fields)
 }

@@ -1,4 +1,4 @@
-use gflow::core::job::{Job, JobState};
+use gflow::core::job::{scheduling::Decision, Job, JobState, JobStateReason};
 use gflow::Client;
 use std::fs;
 use std::time::SystemTime;
@@ -52,6 +52,7 @@ pub(super) fn build_triage_job_output(
         job_id: job.id,
         state: job.state.to_string(),
         reason: job.reason.as_deref().map(ToString::to_string),
+        scheduling: job.scheduling.clone(),
         requested_gpus: job.gpus,
         gpu_ids: job.gpu_ids.as_ref().map(|ids| ids.to_vec()),
         runtime_secs: job_runtime_secs(&job),
@@ -89,23 +90,55 @@ fn retry_hints_for_job(job: &Job, log_excerpt: Option<&str>) -> Vec<String> {
     let mut hints = Vec::new();
 
     match job.state {
-        JobState::Queued => match job.reason.as_deref().map(ToString::to_string) {
-            Some(reason) if reason == "OffHours" => hints.push(
-                "wait for the daemon's off-hours window to have enough time for the job"
-                    .to_string(),
-            ),
-            Some(reason) if reason.contains("Dependency") => hints.push(
-                "inspect dependency jobs before retrying or changing dependencies".to_string(),
-            ),
-            Some(reason) if reason.contains("Memory") => {
-                hints.push("lower memory request or wait for memory pressure to clear".to_string())
-            }
-            Some(reason) if reason.contains("Gpu") || reason.contains("Resources") => hints.push(
-                "check get_queue_pressure for GPU availability, reservations, and running jobs"
-                    .to_string(),
-            ),
-            _ => hints.push("check get_queue_pressure before changing the job".to_string()),
-        },
+        JobState::Queued => {
+            let hint = match (
+                job.scheduling.as_ref().map(|s| s.decision),
+                job.reason.as_deref(),
+            ) {
+                (Some(Decision::RunnerOffline), _) | (_, Some(JobStateReason::RunnerDetached)) => {
+                    "check the submitting user's runner connection"
+                }
+                (Some(Decision::BackfillBlocked { .. }), _)
+                | (_, Some(JobStateReason::WaitingForBackfill(_))) => {
+                    "check the protected job and estimated gap before changing the time limit"
+                }
+                (Some(Decision::Reserved { .. } | Decision::FutureReservation { .. }), _) => {
+                    "check reservation times against the requested runtime"
+                }
+                (Some(Decision::ExceedsCapacity { .. }), _) => {
+                    "compare the GPU request with the enabled devices"
+                }
+                (Some(Decision::GroupLimit { .. }), _) => {
+                    "check how many jobs in the group are running"
+                }
+                (Some(Decision::QuotaReached { .. }), _) => {
+                    "check the effective job and GPU quotas"
+                }
+                (Some(Decision::ScheduledTime { .. }), _) => "check the scheduled start time",
+                (Some(Decision::GpuThreshold), _) => "check GPU utilization and memory thresholds",
+                (Some(Decision::GpuStateUnknown), _) => "check GPU health and NVML availability",
+                (Some(Decision::InsufficientVram { .. }), _) => {
+                    "compare the per-GPU memory request with available VRAM"
+                }
+                (_, Some(JobStateReason::WaitingForOffHours)) => {
+                    "wait for the daemon's off-hours window to have enough time for the job"
+                }
+                (_, Some(JobStateReason::WaitingForDependency)) => {
+                    "inspect dependency jobs before retrying or changing dependencies"
+                }
+                (_, Some(JobStateReason::WaitingForMemory)) => {
+                    "check the job's RAM request and host memory usage"
+                }
+                (_, Some(JobStateReason::WaitingForGpu | JobStateReason::WaitingForResources)) => {
+                    "check get_queue_pressure for GPU availability, reservations, and running jobs"
+                }
+                _ => "check get_queue_pressure before changing the job",
+            };
+            hints.push(hint.to_string());
+        }
+        JobState::Running if job.alive == Some(false) && job.shared.is_some() => {
+            hints.push("verify the retained lease before resubmitting".to_string());
+        }
         JobState::Failed | JobState::Timeout => {
             hints.push("review the log excerpt before using redo_job".to_string());
             if job.max_retries > 0 {
@@ -125,6 +158,9 @@ fn retry_hints_for_job(job: &Job, log_excerpt: Option<&str>) -> Vec<String> {
         }
         JobState::Running => {
             hints.push("job is still running; inspect logs instead of retrying".to_string());
+        }
+        JobState::Unknown => {
+            hints.push("verify the previous execution result before resubmitting".to_string());
         }
         JobState::Finished => {
             hints.push("job finished successfully; retry is usually unnecessary".to_string());

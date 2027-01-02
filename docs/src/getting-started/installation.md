@@ -6,6 +6,8 @@ Install gflow with the steps below.
 The Python package name is `runqd`. It provides `gflowd`, `gbatch`, `gqueue`, `gjob`, `ginfo`, `gcancel`, and `gctl`.
 :::
 
+On a shared Linux workstation, each user installs `runqd`. A trusted user runs `gflowd up --share` and others [join the queue](../user-guide/multi-user).
+
 ## Prerequisites
 
 - **Operating System**: Linux

@@ -520,7 +520,7 @@ pub(crate) async fn build_payloads(
         SchedulerEvent::MemoryAvailabilityChanged { .. }
         | SchedulerEvent::JobExecutionFinished { .. }
         | SchedulerEvent::ZombieJobDetected { .. }
-        | SchedulerEvent::PeriodicHealthCheck => vec![],
+        | SchedulerEvent::ScheduleRequested => vec![],
 
         SchedulerEvent::DaemonStarted => {
             vec![WebhookPayload {
@@ -722,6 +722,9 @@ mod tests {
 
     #[tokio::test]
     async fn test_webhook_delivery_job_submitted_with_user_filter_and_headers() {
+        if !crate::test_support::enter() {
+            return;
+        }
         let (url, received) = start_receiver().await;
 
         let dir = tempdir().unwrap();

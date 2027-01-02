@@ -84,7 +84,12 @@ impl SchedulerRuntime {
         builder = builder.retried_from(Some(original_job.id));
         builder = builder.submitted_by(original_job.submitted_by.to_string());
 
-        builder.build()
+        let mut job = builder.build();
+        job.shared = original_job.shared.clone();
+        if let Some(shared) = &mut job.shared {
+            shared.attempt = None;
+        }
+        job
     }
 
     pub(super) async fn finalize_job_with_retry(

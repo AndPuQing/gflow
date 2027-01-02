@@ -9,7 +9,11 @@ pub async fn handle_cancel(client: &Client, ids: &str, dry_run: bool) -> Result<
     } else {
         for job_id in &job_ids {
             client.cancel_job(*job_id).await?;
-            println!("Job {} cancelled.", job_id);
+            if client.is_shared() {
+                println!("Cancellation requested for job {job_id}.");
+            } else {
+                println!("Job {} cancelled.", job_id);
+            }
         }
     }
 

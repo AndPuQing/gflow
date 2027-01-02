@@ -1,7 +1,6 @@
 use anyhow::{anyhow, Result};
 use clap_verbosity_flag::Verbosity;
 use gflow::tmux::TmuxSession;
-use std::collections::HashSet;
 use std::process::Command;
 use std::time::Duration;
 use tmux_interface::{ListPanes, RenameSession, Tmux};
@@ -21,12 +20,6 @@ pub async fn handle_reload(
     // 1. Check if daemon is running
     let pid = get_daemon_pid().await?;
     tracing::info!("Found running daemon at PID {}", pid);
-    let mut old_pids: HashSet<u32> = pgrep_gflowd_pids()
-        .unwrap_or_default()
-        .into_iter()
-        .collect();
-    old_pids.insert(pid);
-
     // Persist the latest scheduler snapshot before the replacement daemon
     // loads state. SIGUSR2 is a reload handoff, so the old daemon leaves
     // durable job runners alive while it flushes and exits.
@@ -78,7 +71,7 @@ pub async fn handle_reload(
         pid
     );
 
-    let new_pid = match wait_for_new_daemon_pid(&new_session_name, pid, &old_pids).await {
+    let new_pid = match wait_for_new_daemon_pid(&new_session_name, pid).await {
         Ok(new_pid) => {
             tracing::info!("Confirmed new daemon instance at PID {}", new_pid);
             new_pid
@@ -234,47 +227,28 @@ async fn get_daemon_pid() -> Result<u32> {
         ));
     }
 
-    // Strategy: Find gflowd process that is a descendant of the gflow_server tmux session
-    // This is more reliable than just pgrep when multiple daemons might be running
+    daemon_pid_in_session(super::TMUX_SESSION_NAME)
+}
 
-    // First, verify tmux session exists
-    if !gflow::tmux::is_session_exist(super::TMUX_SESSION_NAME) {
-        return Err(anyhow!(
-            "gflowd tmux session '{}' not found. Is the daemon running?",
-            super::TMUX_SESSION_NAME
-        ));
-    }
-
-    let (pane_pid, pane_cmd) = tmux_pane_pid_and_current_command(super::TMUX_SESSION_NAME)?;
-    // `gflowd` is a thin multicall wrapper that `exec()`s the sibling `gflow` binary
-    // as `gflow __multicall gflowd ...`, so the foreground process in tmux is often
-    // reported as `gflow` (not `gflowd`).
-    if pane_cmd == "gflowd" || pane_cmd == "gflow" {
-        return Ok(pane_pid);
-    }
-
-    // pane_pid is the shell when gflowd isn't in the foreground.
-    let shell_pid = pane_pid;
-    let pids = pgrep_gflowd_pids()?;
-
-    // For each candidate PID, check if it's a child of the shell PID
-    for pid in &pids {
-        if is_process_descendant_of(*pid, shell_pid) {
-            tracing::debug!(
-                "Found gflowd PID {} as descendant of tmux session (shell PID {})",
-                pid,
-                shell_pid
-            );
-            return Ok(*pid);
+fn daemon_pid_in_session(session_name: &str) -> Result<u32> {
+    let (pane_pid, pane_cmd) = tmux_pane_pid_and_current_command(session_name)?;
+    // pane_current_command describes the foreground job, but pane_pid can
+    // still be the interactive shell. Signalling the shell orphans gflowd.
+    if matches!(pane_cmd.as_str(), "gflowd" | "gflow") {
+        let pid = gflow::tmux::foreground_job_pgid(session_name)
+            .map(|pgid| pgid as u32)
+            .unwrap_or(pane_pid);
+        if !cfg!(target_os = "linux") || is_gflow_multicall_gflowd(pid) {
+            return Ok(pid);
         }
     }
 
-    // Fallback: if no descendant found, use the first PID (for backward compatibility)
-    tracing::warn!(
-        "Could not verify gflowd PID via tmux session ancestry, using first match: {}",
-        pids[0]
-    );
-    Ok(pids[0])
+    // A legacy daemon or a shell without job control may lack a distinct
+    // foreground group. Only accept a process from this specific pane.
+    pgrep_gflowd_pids()?
+        .into_iter()
+        .find(|pid| is_process_descendant_of(*pid, pane_pid))
+        .ok_or_else(|| anyhow!("Cannot identify gflowd in tmux session '{session_name}'"))
 }
 
 fn is_process_descendant_of(pid: u32, ancestor_pid: u32) -> bool {
@@ -307,40 +281,15 @@ fn is_process_running(pid: u32) -> bool {
     unsafe { libc::kill(pid as libc::pid_t, 0) == 0 }
 }
 
-async fn wait_for_new_daemon_pid(
-    session_name: &str,
-    old_pid: u32,
-    old_pids: &HashSet<u32>,
-) -> Result<u32> {
+async fn wait_for_new_daemon_pid(session_name: &str, old_pid: u32) -> Result<u32> {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     let mut last_tmux_err: Option<anyhow::Error> = None;
 
     while tokio::time::Instant::now() < deadline {
-        // Fast path: if gflowd is running in the foreground in this tmux pane, pane_pid is the daemon PID.
-        match tmux_pane_pid_and_current_command(session_name) {
-            Ok((pane_pid, cmd)) => {
-                if (cmd == "gflowd" || cmd == "gflow") && pane_pid != old_pid {
-                    return Ok(pane_pid);
-                }
-            }
+        match daemon_pid_in_session(session_name) {
+            Ok(pid) if pid != old_pid => return Ok(pid),
+            Ok(_) => {}
             Err(e) => last_tmux_err = Some(e),
-        }
-
-        // Fallback: detect a newly-created gflowd PID by diffing process lists.
-        if let Ok(pids) = pgrep_gflowd_pids() {
-            let mut new_candidates: Vec<u32> = pids
-                .into_iter()
-                .filter(|pid| *pid != old_pid && !old_pids.contains(pid))
-                .collect();
-
-            if !new_candidates.is_empty() {
-                if new_candidates.len() == 1 {
-                    return Ok(new_candidates[0]);
-                }
-
-                new_candidates.sort_by_key(|pid| proc_start_time(*pid).unwrap_or(0));
-                return Ok(*new_candidates.last().unwrap());
-            }
         }
 
         tokio::time::sleep(Duration::from_millis(200)).await;
@@ -462,13 +411,6 @@ fn cmdline_is_gflow_multicall_gflowd(cmdline: &[u8]) -> bool {
         .collect();
     // argv: gflow __multicall gflowd ...
     args.len() >= 3 && args[1] == b"__multicall" && args[2] == b"gflowd"
-}
-
-fn proc_start_time(pid: u32) -> Option<u64> {
-    let stat_path = format!("/proc/{}/stat", pid);
-    let stat = std::fs::read_to_string(&stat_path).ok()?;
-    let (_, start_time) = parse_proc_stat_ppid_and_starttime(&stat)?;
-    Some(start_time)
 }
 
 fn parse_proc_stat_ppid_and_starttime(stat: &str) -> Option<(u32, u64)> {

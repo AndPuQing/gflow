@@ -10,7 +10,7 @@
     "preview": "vite preview"
   },
   "dependencies": {
-    "@fontsource-variable/geist": "^5.2.8",
+    "@fontsource-variable/geist": "^6.0.0",
     "@tailwindcss/vite": "^4.2.4",
     "@tanstack/react-table": "^9.0.0",
     "class-variance-authority": "^0.7.1",

@@ -105,15 +105,17 @@ gjob release <job_ids> --at <time>
 
 `<job_ids>` supports single IDs, comma-separated lists, and ranges such as `1-3`.
 
-With `--at <time>` the job is released immediately but does not start before
-the given time (delayed release): the job is queued with reason `BeginTime`
-and becomes schedulable when the time arrives. `--at` accepts `HH:MM[:SS]`,
+With `--at <time>` the job returns to the queue immediately. The queue shows
+the earliest start time. Scheduling can begin once that time arrives.
+`--at` accepts `HH:MM[:SS]`,
 `YYYY-MM-DD[THH:MM[:SS]]`, or relative `now+N[s|m|h|d]` (minutes by default).
 
 ### `gjob show <job_ids>`
 
 Show detailed job information including resources, dependencies, timing, and tmux session name.
-When the scheduler records a state reason, `Reason` appears directly below `State`.
+`Reason` names the check that blocked this job. One extra line can give the numbers behind it.
+For example, `Reason=May delay #42` with `Backfill=20m requested, ~12m gap at 14:00`
+means the scheduler estimated a 12-minute gap at 14:00. Actual release depends on the running job.
 
 Alias: `gjob s`
 

@@ -60,7 +60,7 @@ pub async fn handle_up(
             super::TMUX_SESSION_NAME
         );
     } else {
-        start_daemon_direct(&start_options)?;
+        start_daemon_direct(&start_options, false)?;
     }
 
     Ok(())
@@ -70,13 +70,19 @@ pub async fn handle_up(
 /// an exclusive flock on `gflowd.lock` and writes its identity there, so
 /// `gflowd down` / `gflowd status` can manage it safely (no stale pidfile,
 /// no PID-reuse mis-kills).
-fn start_daemon_direct(options: &super::DaemonStartOptions<'_>) -> Result<()> {
+pub(super) fn start_daemon_direct(
+    options: &super::DaemonStartOptions<'_>,
+    shared: bool,
+) -> Result<()> {
     let exe = crate::multicall::multicall_executable()
         .context("failed to resolve current gflow binary")?;
     let mut args = super::daemon_start_args(options)?;
     // Internal flag: tells the daemon it is being hosted directly and must
     // hold the daemon flock for its lifetime.
     args.push("--direct-internal".to_string());
+    if shared {
+        args.push("--share-internal".into());
+    }
 
     let data_dir = gflow::paths::get_data_dir()?;
     let log_dir = data_dir.join("logs");

@@ -1,15 +1,16 @@
+use super::super::shared::Peer;
 use super::super::state::{reject_if_read_only, ServerState};
 use crate::multicall::gflowd::events::SchedulerEvent;
+use axum::Extension;
 use axum::{
     extract::{Path, Query, State},
     http::{HeaderValue, StatusCode},
     response::{IntoResponse, Response},
     Json,
 };
-use gflow::client::{ListJobsQuery, LIST_JOBS_TOTAL_HEADER};
+use gflow::client::{JobBatch, ListJobsQuery, LIST_JOBS_TOTAL_HEADER};
 use gflow::core::job::{Job, JobRuntime, JobSpec, JobState};
 use std::borrow::Cow;
-use std::collections::HashMap;
 
 #[axum::debug_handler]
 pub(in crate::multicall::gflowd::server) async fn info(
@@ -72,6 +73,7 @@ fn merge_job_ids<'a>(mut indexes: impl Iterator<Item = &'a [u32]>) -> Cow<'a, [u
 pub(in crate::multicall::gflowd::server) async fn list_jobs(
     State(server_state): State<ServerState>,
     Query(params): Query<ListJobsQuery>,
+    peer: Option<Extension<Peer>>,
 ) -> Result<Response, StatusCode> {
     let states: Vec<JobState> = params
         .state
@@ -130,7 +132,11 @@ pub(in crate::multicall::gflowd::server) async fn list_jobs(
         }
 
         if matched >= offset && jobs.len() < limit {
-            jobs.push(Job::from_parts(spec.clone(), rt.clone()));
+            let job = Job::from_parts(spec.clone(), rt.clone());
+            jobs.push(match &peer {
+                Some(Extension(peer)) => peer.visible(job),
+                None => job,
+            });
         }
         matched += 1;
         !params.include_total && jobs.len() >= limit
@@ -160,6 +166,9 @@ pub(in crate::multicall::gflowd::server) async fn list_jobs(
         }
     }
 
+    for job in &mut jobs {
+        state.annotate_lease(job);
+    }
     let executor = state.executor();
     drop(state);
     // Liveness is a display hint. Probe after snapshotting the page and releasing the lock.
@@ -286,11 +295,25 @@ pub(in crate::multicall::gflowd::server) async fn create_job(
 #[axum::debug_handler]
 pub(in crate::multicall::gflowd::server) async fn create_jobs_batch(
     State(server_state): State<ServerState>,
-    Json(input): Json<Vec<Job>>,
+    peer: Option<Extension<Peer>>,
+    Json(batch): Json<JobBatch>,
 ) -> Response {
     if let Some(resp) = reject_if_read_only(&server_state).await {
         return resp;
     }
+    let (mut input, shared) = match (peer, batch) {
+        (None, JobBatch::Personal(jobs)) => (jobs, None),
+        (Some(Extension(peer)), JobBatch::Shared { jobs, environment }) => {
+            (jobs, Some((peer, environment)))
+        }
+        _ => {
+            return (
+                StatusCode::BAD_REQUEST,
+                "Submission does not match queue mode",
+            )
+                .into_response()
+        }
+    };
     if input.is_empty() {
         return (
             StatusCode::BAD_REQUEST,
@@ -307,6 +330,14 @@ pub(in crate::multicall::gflowd::server) async fn create_jobs_batch(
             .into_response();
     }
 
+    let snapshot = if let Some((peer, environment)) = shared {
+        match peer.bind(&mut input) {
+            Ok(id) => Some((id, environment)),
+            Err(error) => return (StatusCode::BAD_REQUEST, error.to_string()).into_response(),
+        }
+    } else {
+        None
+    };
     tracing::info!(count = input.len(), "Received batch job submission");
 
     // Validate and submit jobs
@@ -354,7 +385,7 @@ pub(in crate::multicall::gflowd::server) async fn create_jobs_batch(
             }
         }
 
-        match state.submit_jobs(input).await {
+        match state.submit_jobs(input, snapshot).await {
             Ok(result) => result,
             Err(error) => {
                 tracing::warn!(%error, "Batch job submission failed: project policy validation");
@@ -412,6 +443,7 @@ pub(in crate::multicall::gflowd::server) async fn get_job(
     let Some(mut job) = state.get_job(id) else {
         return Err(StatusCode::NOT_FOUND);
     };
+    state.annotate_lease(&mut job);
     let executor = state.executor();
     drop(state);
     executor.annotate_liveness(std::slice::from_mut(&mut job));
@@ -736,7 +768,16 @@ pub(in crate::multicall::gflowd::server) async fn cancel_job(
 
     let result = {
         let mut state = server_state.scheduler.write().await;
-        state.cancel_job(id).await
+        let canceled = state.cancel_job(id).await;
+        if canceled
+            && state.is_shared()
+            && state
+                .get_job(id)
+                .is_some_and(|job| job.state == JobState::Running)
+        {
+            return StatusCode::ACCEPTED.into_response();
+        }
+        canceled
     }; // Lock released here
 
     if result {
@@ -784,6 +825,10 @@ pub(in crate::multicall::gflowd::server) async fn hold_job(
     }; // Lock released here
 
     if success {
+        // A held job no longer needs the resources protected for backfill.
+        server_state
+            .event_bus
+            .publish(SchedulerEvent::ScheduleRequested);
         (StatusCode::OK, Json(())).into_response()
     } else {
         (StatusCode::NOT_FOUND, Json(())).into_response()
@@ -1017,6 +1062,9 @@ pub(in crate::multicall::gflowd::server) async fn set_allowed_gpus(
     }
 
     state.set_allowed_gpu_indices(request.allowed_indices.clone());
+    server_state
+        .event_bus
+        .publish(SchedulerEvent::ScheduleRequested);
 
     tracing::info!(allowed_indices = ?request.allowed_indices, "GPU configuration updated");
 
@@ -1123,24 +1171,7 @@ pub(in crate::multicall::gflowd::server) struct SetGroupMaxConcurrencyRequest {
     max_concurrent: usize,
 }
 
-#[derive(serde::Deserialize)]
-pub(crate) struct UpdateJobRequest {
-    pub command: Option<String>,
-    pub script: Option<std::path::PathBuf>,
-    pub gpus: Option<u32>,
-    pub conda_env: Option<Option<String>>, // Nested Option to allow clearing
-    pub priority: Option<u8>,
-    pub parameters: Option<HashMap<String, String>>,
-    pub time_limit: Option<Option<std::time::Duration>>,
-    pub memory_limit_mb: Option<Option<u64>>,
-    pub gpu_memory_limit_mb: Option<Option<u64>>,
-    pub depends_on_ids: Option<Vec<u32>>,
-    pub dependency_mode: Option<Option<gflow::core::job::DependencyMode>>,
-    pub auto_cancel_on_dependency_failure: Option<bool>,
-    pub max_concurrent: Option<Option<usize>>,
-    pub max_retries: Option<Option<u32>>,
-    pub notifications: Option<gflow::core::job::JobNotifications>,
-}
+pub(crate) use gflow::client::UpdateJobRequest;
 
 #[axum::debug_handler]
 pub(in crate::multicall::gflowd::server) async fn set_group_max_concurrency(
@@ -1203,6 +1234,9 @@ pub(in crate::multicall::gflowd::server) async fn set_group_max_concurrency(
         updated_jobs
     }; // Lock released here
 
+    server_state
+        .event_bus
+        .publish(SchedulerEvent::ScheduleRequested);
     tracing::info!(
         group_id = %group_id,
         updated_count = updated_jobs.len(),

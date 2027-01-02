@@ -21,6 +21,22 @@ pub struct GCtl {
 
 #[derive(Debug, Parser)]
 pub enum Commands {
+    /// Approve a local queue member (only the owner can grant admin)
+    #[cfg(target_os = "linux")]
+    Approve {
+        user: String,
+        #[arg(long)]
+        admin: bool,
+    },
+    /// Show queue members and pending requests
+    #[cfg(target_os = "linux")]
+    Members,
+    /// Remove a local user's queue access
+    #[cfg(target_os = "linux")]
+    Revoke { user: String },
+    /// Release a detached lease after verifying that the entire job tree has exited
+    #[cfg(target_os = "linux")]
+    Reclaim { job_id: u32 },
     /// Set which GPUs the scheduler can use
     SetGpus {
         /// GPU indices (e.g., "0,2" or "0-2"), or "all" for all GPUs

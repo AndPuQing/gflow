@@ -64,6 +64,7 @@ fn compute_stats(specs: &[JobSpec], runtimes: &[JobRuntime], params: StatsQuery)
             JobState::Failed => stats.failed_jobs += 1,
             JobState::Cancelled => stats.cancelled_jobs += 1,
             JobState::Timeout => stats.timeout_jobs += 1,
+            JobState::Unknown => {}
             JobState::Running => stats.running_jobs += 1,
             JobState::Queued => stats.queued_jobs += 1,
             JobState::Hold => {}

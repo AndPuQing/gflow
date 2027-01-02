@@ -3,9 +3,23 @@ use std::process::ExitCode;
 
 const MULTICALL_SENTINEL: &str = "__multicall";
 
-#[tokio::main]
-async fn main() -> ExitCode {
-    match real_main().await {
+fn main() -> ExitCode {
+    // Keep the runner lightweight. Each job supervisor reaps its own subtree.
+    let internal = std::env::args_os()
+        .skip(1)
+        .take(2)
+        .any(|arg| matches!(arg.to_str(), Some("_runner" | "_exec")));
+    let mut runtime = if internal {
+        tokio::runtime::Builder::new_current_thread()
+    } else {
+        tokio::runtime::Builder::new_multi_thread()
+    };
+    match runtime
+        .enable_all()
+        .build()
+        .expect("start runtime")
+        .block_on(real_main())
+    {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
             eprintln!("{err:?}");

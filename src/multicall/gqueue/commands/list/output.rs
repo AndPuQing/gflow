@@ -1,6 +1,5 @@
-use crate::multicall::gqueue::commands::list::display::get_job_reason_display;
 use anyhow::Result;
-use gflow::core::job::JobState;
+use gflow::core::job::{scheduling::Scheduling, JobState, JobStateReason};
 use serde::Serialize;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, strum::EnumString)]
@@ -26,6 +25,8 @@ pub(super) struct JobOutput {
     pub(super) submitted_at: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) reason: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) scheduling: Option<Box<Scheduling>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) memory_mb: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -57,14 +58,27 @@ impl JobOutput {
                     .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
                     .into()
             }),
-            reason: match job.state {
-                JobState::Queued | JobState::Hold | JobState::Cancelled => Some(
-                    get_job_reason_display(job)
-                        .trim_matches(|c| c == '(' || c == ')')
-                        .to_string(),
-                ),
+            // Existing JSON/YAML/CSV consumers rely on these exact labels.
+            reason: match (job.state, job.reason.as_deref()) {
+                (JobState::Running, Some(reason)) if job.alive == Some(false) => {
+                    Some(reason.to_string())
+                }
+                (JobState::Queued | JobState::Hold | JobState::Cancelled, reason) => {
+                    Some(match reason {
+                        Some(JobStateReason::CancelledByUser) => "-".into(),
+                        Some(reason) => reason.to_string(),
+                        None if job.state == JobState::Hold => {
+                            JobStateReason::JobHeldUser.to_string()
+                        }
+                        None if job.state == JobState::Queued => {
+                            JobStateReason::WaitingForResources.to_string()
+                        }
+                        None => "-".into(),
+                    })
+                }
                 _ => None,
             },
+            scheduling: job.scheduling.clone(),
             memory_mb: job.memory_limit_mb,
             time_limit: job.time_limit.map(gflow::utils::format_duration),
         }
@@ -130,4 +144,47 @@ pub(super) fn output_yaml(jobs: &[gflow::core::job::Job]) -> Result<()> {
     };
     println!("{}", serde_yaml::to_string(&output)?);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::job::{
+        scheduling::{BackfillConstraint, Decision},
+        Job,
+    };
+
+    #[test]
+    fn structured_reasons_are_additive_and_round_trip_without_parsing_prose() {
+        let decision = Decision::BackfillBlocked {
+            blocking_job_id: 42,
+            requested_secs: Some(1200),
+            available_gap_secs: Some(720),
+            constraint: BackfillConstraint::GpuCapacity,
+        };
+        let job = Job {
+            scheduling: Some(Box::new(Scheduling::evaluated(
+                decision,
+                std::time::SystemTime::now(),
+                None,
+            ))),
+            reason: Some(Box::new(JobStateReason::WaitingForBackfill(42))),
+            ..Job::default()
+        };
+        let job: Job = serde_json::from_slice(&serde_json::to_vec(&job).unwrap()).unwrap();
+        let output = JobOutput::from_job(&job);
+        let json = serde_json::to_value(&output).unwrap();
+        assert_eq!(json["reason"], "Backfill:42");
+        assert_eq!(json["scheduling"]["code"], "backfill_blocked");
+        assert_eq!(json["scheduling"]["summary"], "May delay #42");
+        assert_eq!(json["scheduling"]["detail"]["available_gap_secs"], 720);
+        let yaml: serde_json::Value =
+            serde_yaml::from_str(&serde_yaml::to_string(&output).unwrap()).unwrap();
+        assert_eq!(json, yaml);
+        let old_job: Job =
+            serde_json::from_str(r#"{"state":"Queued","reason":"WaitingForGpu"}"#).unwrap();
+        let old_output = serde_json::to_value(JobOutput::from_job(&old_job)).unwrap();
+        assert_eq!(old_output["reason"], "Resources");
+        assert!(old_output.get("scheduling").is_none());
+    }
 }

@@ -7,6 +7,7 @@
 //! feature flag or configuration option for production deployments.
 
 mod handlers;
+mod shared;
 mod state;
 mod web_ui;
 
@@ -32,11 +33,25 @@ use std::time::Duration;
 use tokio::sync::Semaphore;
 use tracing::Instrument;
 
-pub async fn run(config: gflow::config::Config) -> anyhow::Result<()> {
+pub async fn run(config: gflow::config::Config, shared_mode: bool) -> anyhow::Result<()> {
     if let Some(limits) = config.daemon.gpu_admission {
         limits.validate()?;
     }
-    let state_dir = gflow::paths::get_data_dir()?;
+    let mut state_dir = gflow::paths::get_data_dir()?;
+    #[cfg(target_os = "linux")]
+    let shared_listener = if shared_mode {
+        use crate::multicall::shared::{self, Queue};
+        let queue = Queue::selected()?
+            .filter(|q| q.owner == shared::uid() && q.owner != 0)
+            .ok_or_else(|| anyhow::anyhow!("Missing shared queue owner"))?;
+        state_dir = shared::queue_dir()?;
+        shared::private_dir(&state_dir)?;
+        Some((Queue::listen()?, queue))
+    } else {
+        None
+    };
+    #[cfg(not(target_os = "linux"))]
+    anyhow::ensure!(!shared_mode, "Shared mode requires Linux");
     let allowed_gpus = config.daemon.gpus.clone();
     let gpu_allocation_strategy = config.daemon.gpu_allocation_strategy;
     let gpu_poll_interval_secs = config.daemon.gpu_poll_interval_secs;
@@ -50,8 +65,10 @@ pub async fn run(config: gflow::config::Config) -> anyhow::Result<()> {
     }
     let gpu_poll_interval = Duration::from_secs(gpu_poll_interval_secs);
 
-    // Inject the configured job executor (default: tmux; process opt-in)
+    // A shared scheduler only grants leases, including for its own jobs.
     let executor: Box<dyn Executor> = match config.executor.r#type {
+        #[cfg(target_os = "linux")]
+        _ if shared_mode => Box::new(super::scheduler_runtime::LeaseExecutor),
         ExecutorType::Process => Box::new(ProcessExecutor::new()),
         ExecutorType::Tmux => Box::new(TmuxExecutor),
     };
@@ -74,6 +91,7 @@ pub async fn run(config: gflow::config::Config) -> anyhow::Result<()> {
         config.daemon.fair_share.clone(),
     )?;
     scheduler_runtime.configure_off_hours(&config)?;
+    scheduler_runtime.set_backfill(config.daemon.backfill);
     scheduler_runtime.set_gpu_admission(config.daemon.gpu_admission);
     scheduler_runtime.set_state_saver(state_saver_handle.clone());
     scheduler_runtime.set_quota_baseline(config.quota.clone());
@@ -81,6 +99,18 @@ pub async fn run(config: gflow::config::Config) -> anyhow::Result<()> {
     // Keep an executor handle for graceful shutdown (terminates managed jobs).
     let shutdown_executor = scheduler_runtime.executor();
 
+    anyhow::ensure!(
+        scheduler_runtime
+            .job_specs()
+            .iter()
+            .all(|job| job.shared.is_some() == shared_mode),
+        "State belongs to a different execution mode"
+    );
+    if shared_mode {
+        anyhow::ensure!(scheduler_runtime.state_writable(), "Invalid shared state");
+        #[cfg(target_os = "linux")]
+        scheduler_runtime.recover_leases()?;
+    }
     let scheduler = Arc::new(tokio::sync::RwLock::new(scheduler_runtime));
     let scheduler_clone = Arc::clone(&scheduler);
 
@@ -124,6 +154,8 @@ pub async fn run(config: gflow::config::Config) -> anyhow::Result<()> {
 
     // Create server state with scheduler, event bus, and state saver
     let server_state = state::ServerState::new(scheduler, event_bus, state_saver_handle.clone());
+    #[cfg(target_os = "linux")]
+    let auth_state = server_state.clone();
 
     // Spawn notification dispatchers (best-effort)
     if notifications.enabled
@@ -211,6 +243,18 @@ pub async fn run(config: gflow::config::Config) -> anyhow::Result<()> {
         .layer(middleware::from_fn(request_tracing_middleware))
         .with_state(server_state);
 
+    #[cfg(target_os = "linux")]
+    if let Some((listener, queue)) = shared_listener {
+        return shared::serve(
+            listener,
+            app,
+            auth_state,
+            state_saver_handle,
+            shutdown_executor,
+            queue,
+        )
+        .await;
+    }
     // Create socket with SO_REUSEPORT for hot reload support
     let host = &config.daemon.host;
     let port = config.daemon.port;

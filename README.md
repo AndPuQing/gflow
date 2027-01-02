@@ -51,6 +51,10 @@ pip install --index-url https://test.pypi.org/simple/ runqd
 
 ## Quick Start
 
+On a [shared Linux workstation](docs/src/user-guide/multi-user.md), install the CLI per account and choose a queue owner you trust to run commands as you. Bob runs `gflowd up --share`, Alice runs `gflowd join bob`, and Bob runs `gctl approve alice`. They now share one queue and each job runs under its submitter’s account.
+
+For a personal scheduler, run the following commands.
+
 ```bash
 gflowd init
 gflowd start

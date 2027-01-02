@@ -1,5 +1,5 @@
 use anyhow::{Context, Result};
-use gflow::core::executor::{ExecutionResult, ExecutionStatus, Executor};
+use gflow::core::executor::{ExecutionResult, ExecutionStatus, Executor, ExitCheck};
 use gflow::core::job::{Job, JobState};
 use gflow::utils::substitute_parameters;
 use serde::{Deserialize, Serialize};
@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+use tokio::sync::Notify;
 
 /// How long to wait for a SIGTERM'd process group to exit before escalating
 /// to SIGKILL.
@@ -74,7 +75,7 @@ impl ProcessExecutor {
 
     fn group_is_alive(pgid: i32) -> bool {
         let rc = unsafe { libc::kill(-pgid, 0) };
-        rc == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+        rc == 0 || std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
     }
 
     fn process_start_time(pid: i32) -> Option<u64> {
@@ -508,7 +509,16 @@ impl Executor for ProcessExecutor {
             .collect()
     }
 
-    fn terminate(&self, job_id: u32, _run_name: Option<&str>) -> Result<()> {
+    fn terminate(&self, job_id: u32, run_name: Option<&str>) -> Result<()> {
+        self.terminate_tracked(job_id, run_name, None).map(drop)
+    }
+
+    fn terminate_tracked(
+        &self,
+        job_id: u32,
+        _run_name: Option<&str>,
+        wake: Option<Arc<Notify>>,
+    ) -> Result<Option<ExitCheck>> {
         let metadata = Self::metadata(job_id).ok();
         let (pid, pgid) = metadata
             .as_ref()
@@ -521,12 +531,15 @@ impl Executor for ProcessExecutor {
                     .map(|process| (process.pid, process.pid))
             })
             .unwrap_or((0, 0));
-        if pid == 0 || pgid == 0 {
-            return Ok(());
+        if pid <= 1 || pgid <= 1 {
+            anyhow::ensure!(wake.is_none(), "No process identity for job {job_id}");
+            return Ok(None);
         }
         if let Some(metadata) = metadata.as_ref() {
             if !Self::process_identity_matches(metadata) {
-                return Ok(());
+                // A group leader can exit before its workers. Do not signal
+                // an unverified identity, or release its resources early.
+                return Ok(group_exit_check(pgid, &wake));
             }
         }
 
@@ -535,26 +548,13 @@ impl Executor for ProcessExecutor {
         let rc = unsafe { libc::kill(-pgid, libc::SIGTERM) };
         if rc != 0 {
             let err = std::io::Error::last_os_error();
-            if matches!(err.raw_os_error(), Some(libc::ESRCH) | Some(libc::EPERM)) {
-                return Ok(());
+            if err.raw_os_error() == Some(libc::ESRCH) {
+                return Ok(None);
             }
             return Err(err.into());
         }
 
-        std::thread::spawn(move || {
-            let deadline = Instant::now() + TERMINATE_GRACE;
-            while Instant::now() < deadline {
-                if !Self::group_is_alive(pgid) {
-                    return;
-                }
-                std::thread::sleep(Duration::from_millis(100));
-            }
-            tracing::warn!(pid, pgid, "Process group ignored SIGTERM, sending SIGKILL");
-            unsafe {
-                libc::kill(-pgid, libc::SIGKILL);
-            }
-        });
-        Ok(())
+        Ok(escalate_group(pgid, &[libc::SIGKILL], wake))
     }
 
     fn is_running(&self, job_id: u32, run_name: Option<&str>) -> bool {
@@ -623,29 +623,42 @@ impl Executor for ProcessExecutor {
     }
 }
 
-/// Stop what is left of a tmux job's process group after C-c, in the background
-/// (never blocks the scheduler). The job gets `TERMINATE_GRACE` to exit on SIGINT.
-/// Then the group gets SIGTERM, and SIGKILL after one more `TERMINATE_GRACE`.
-fn stop_group_after_ctrl_c(pgid: i32) {
+fn group_exit_check(pgid: i32, wake: &Option<Arc<Notify>>) -> Option<ExitCheck> {
+    wake.as_ref()
+        .map(|_| Box::new(move || !ProcessExecutor::group_is_alive(pgid)) as ExitCheck)
+}
+
+/// Reuse the cancellation worker for timeouts. A tmux job starts with
+/// C-c, a process job with SIGTERM. Neither signal proves the group exited.
+fn escalate_group(
+    pgid: i32,
+    signals: &'static [i32],
+    wake: Option<Arc<Notify>>,
+) -> Option<ExitCheck> {
+    let check = group_exit_check(pgid, &wake);
     std::thread::spawn(move || {
-        for signal in [libc::SIGTERM, libc::SIGKILL] {
+        'escalate: for &signal in signals {
             let deadline = Instant::now() + TERMINATE_GRACE;
             while Instant::now() < deadline {
                 if !ProcessExecutor::group_is_alive(pgid) {
-                    return;
+                    break 'escalate;
                 }
                 std::thread::sleep(Duration::from_millis(100));
             }
             tracing::warn!(
                 pgid,
                 signal,
-                "tmux job process group still alive after cancel, sending signal"
+                "Job process group still alive after stop request, sending signal"
             );
             unsafe {
                 libc::kill(-pgid, signal);
             }
         }
+        if let Some(wake) = wake {
+            wake.notify_one();
+        }
     });
+    check
 }
 
 /// Legacy tmux-based executor: creates a detached tmux session per job and
@@ -729,17 +742,33 @@ impl Executor for TmuxExecutor {
         Ok(())
     }
 
-    fn terminate(&self, _job_id: u32, run_name: Option<&str>) -> Result<()> {
+    fn terminate(&self, job_id: u32, run_name: Option<&str>) -> Result<()> {
+        self.terminate_tracked(job_id, run_name, None).map(drop)
+    }
+
+    fn terminate_tracked(
+        &self,
+        _job_id: u32,
+        run_name: Option<&str>,
+        wake: Option<Arc<Notify>>,
+    ) -> Result<Option<ExitCheck>> {
         if let Some(name) = run_name {
             // Read the job's process group before C-c: the group leader can exit on SIGINT,
             // while background children that ignore SIGINT stay in the group.
-            let job_pgid = gflow::tmux::foreground_job_pgid(name);
+            let job_pgid = gflow::tmux::try_foreground_job_pgid(name);
             gflow::tmux::send_ctrl_c(name)?;
+            let job_pgid = if wake.is_some() {
+                job_pgid?
+            } else {
+                job_pgid.ok().flatten()
+            };
             if let Some(pgid) = job_pgid {
-                stop_group_after_ctrl_c(pgid);
+                return Ok(escalate_group(pgid, &[libc::SIGTERM, libc::SIGKILL], wake));
             }
+        } else {
+            anyhow::ensure!(wake.is_none(), "Missing tmux session name");
         }
-        Ok(())
+        Ok(None)
     }
 
     fn is_running(&self, _job_id: u32, run_name: Option<&str>) -> bool {
@@ -793,6 +822,7 @@ impl Executor for TmuxExecutor {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::enter_with_paths;
     use gflow::core::job::JobState;
     use std::path::PathBuf;
 
@@ -801,13 +831,16 @@ mod tests {
             id,
             command: Some(command.into()),
             state: JobState::Queued,
-            run_dir: PathBuf::from("/tmp"),
+            run_dir: std::env::current_dir().unwrap(),
             ..Default::default()
         }
     }
 
     #[test]
     fn tmux_batch_liveness_matches_full_session_names() {
+        if !crate::test_support::enter_with_tmux(&mut Command::new("tmux")) {
+            return;
+        }
         let prefix = format!("gflow-test-batch-liveness-{}", std::process::id());
         let requested = format!("{prefix}\nsibling");
         let created = match Command::new("tmux")
@@ -906,6 +939,9 @@ mod tests {
 
     #[test]
     fn test_tmux_terminate_stops_background_children_that_ignore_sigint() {
+        if !crate::test_support::enter_with_tmux(&mut Command::new("tmux")) {
+            return;
+        }
         let name = format!(
             "gflow-test-cancel-{}-{}",
             std::process::id(),
@@ -975,7 +1011,7 @@ mod tests {
         let job = Job {
             id: 1,
             state: JobState::Queued,
-            run_dir: PathBuf::from("/tmp"),
+            run_dir: std::env::current_dir().unwrap(),
             ..Default::default()
         };
         assert!(ProcessExecutor::build_runner_command(
@@ -998,36 +1034,8 @@ mod tests {
 
     // ── conda environment tests ─────────────────────────────────────────────
 
-    /// Serializes tests that mutate conda-related process environment
-    /// variables, which are read when a runner command is built.
-    static CONDA_ENV_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-    fn with_conda_env_vars<T>(vars: &[(&str, Option<&str>)], f: impl FnOnce() -> T) -> T {
-        let _guard = CONDA_ENV_TEST_LOCK
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let old: Vec<(String, Option<String>)> = vars
-            .iter()
-            .map(|(key, _)| (key.to_string(), std::env::var(key).ok()))
-            .collect();
-        for (key, value) in vars {
-            match value {
-                Some(value) => std::env::set_var(key, value),
-                None => std::env::remove_var(key),
-            }
-        }
-        let result = f();
-        for (key, value) in &old {
-            match value {
-                Some(value) => std::env::set_var(key, value),
-                None => std::env::remove_var(key),
-            }
-        }
-        result
-    }
-
-    fn make_fake_conda_root(tempdir: &std::path::Path, init_extra: &str) -> PathBuf {
-        let root = tempdir.join("fakeroot");
+    fn make_fake_conda_root(init_extra: &str) -> PathBuf {
+        let root = PathBuf::from("fakeroot");
         fs::create_dir_all(root.join("bin")).unwrap();
         fs::create_dir_all(root.join("etc/profile.d")).unwrap();
         fs::write(root.join("bin/conda"), "#!/bin/sh\n").unwrap();
@@ -1041,104 +1049,71 @@ mod tests {
 
     #[test]
     fn test_conda_root_located_from_conda_exe() {
-        let tempdir = tempfile::tempdir().unwrap();
-        let root = make_fake_conda_root(tempdir.path(), "");
-        let found = with_conda_env_vars(
-            &[("CONDA_EXE", Some(root.join("bin/conda").to_str().unwrap()))],
-            locate_conda_root,
-        )
-        .unwrap();
-        assert_eq!(found, root);
+        if !enter_with_paths(&[("CONDA_EXE", "fakeroot/bin/conda")]) {
+            return;
+        }
+        let root = make_fake_conda_root("");
+        assert_eq!(locate_conda_root().unwrap(), root);
     }
 
     #[test]
     fn test_conda_root_located_from_path() {
-        let tempdir = tempfile::tempdir().unwrap();
-        let root = make_fake_conda_root(tempdir.path(), "");
-        let found = with_conda_env_vars(
-            &[
-                ("CONDA_EXE", None),
-                ("CONDA_PREFIX", None),
-                ("PATH", Some(root.join("bin").to_str().unwrap())),
-            ],
-            locate_conda_root,
-        )
-        .unwrap();
-        assert_eq!(found, root);
+        if !enter_with_paths(&[("PATH", "fakeroot/bin")]) {
+            return;
+        }
+        let root = make_fake_conda_root("");
+        assert_eq!(locate_conda_root().unwrap(), root);
     }
 
     #[test]
     fn test_conda_root_located_from_condabin_on_path() {
-        let tempdir = tempfile::tempdir().unwrap();
-        let root = tempdir.path().join("fakeroot");
+        if !enter_with_paths(&[("PATH", "fakeroot/condabin")]) {
+            return;
+        }
+        let root = PathBuf::from("fakeroot");
         fs::create_dir_all(root.join("condabin")).unwrap();
         fs::create_dir_all(root.join("etc/profile.d")).unwrap();
         fs::write(root.join("condabin/conda"), "#!/bin/sh\n").unwrap();
         fs::write(root.join("etc/profile.d/conda.sh"), "# fake\n").unwrap();
-        let root = fs::canonicalize(root).unwrap();
-        let found = with_conda_env_vars(
-            &[
-                ("CONDA_EXE", None),
-                ("CONDA_PREFIX", None),
-                ("PATH", Some(root.join("condabin").to_str().unwrap())),
-            ],
-            locate_conda_root,
-        )
-        .unwrap();
-        assert_eq!(found, root);
+        assert_eq!(
+            locate_conda_root().unwrap(),
+            fs::canonicalize(root).unwrap()
+        );
     }
 
     #[test]
     fn test_conda_root_located_from_conda_prefix() {
-        let tempdir = tempfile::tempdir().unwrap();
-        let root = make_fake_conda_root(tempdir.path(), "");
-        let env_dir = root.join("envs/nested");
-        fs::create_dir_all(&env_dir).unwrap();
-        let found = with_conda_env_vars(
-            &[
-                ("CONDA_EXE", None),
-                ("CONDA_PREFIX", Some(env_dir.to_str().unwrap())),
-                ("PATH", Some("/nonexistent-for-test")),
-            ],
-            locate_conda_root,
-        )
-        .unwrap();
-        assert_eq!(found, root);
+        if !enter_with_paths(&[("CONDA_PREFIX", "fakeroot/envs/nested"), ("PATH", "empty")]) {
+            return;
+        }
+        let root = make_fake_conda_root("");
+        fs::create_dir_all(root.join("envs/nested")).unwrap();
+        assert_eq!(locate_conda_root().unwrap(), root);
     }
 
     #[cfg(unix)]
     #[test]
     fn test_conda_root_located_through_symlink() {
-        let tempdir = tempfile::tempdir().unwrap();
-        let root = make_fake_conda_root(tempdir.path(), "");
-        let link_dir = tempdir.path().join("links");
-        fs::create_dir_all(&link_dir).unwrap();
-        std::os::unix::fs::symlink(root.join("bin/conda"), link_dir.join("conda")).unwrap();
-        let found = with_conda_env_vars(
-            &[
-                ("CONDA_EXE", None),
-                ("CONDA_PREFIX", None),
-                ("PATH", Some(link_dir.to_str().unwrap())),
-            ],
-            locate_conda_root,
-        )
-        .unwrap();
-        assert_eq!(found, root);
+        if !enter_with_paths(&[("PATH", "links")]) {
+            return;
+        }
+        let root = make_fake_conda_root("");
+        fs::create_dir("links").unwrap();
+        std::os::unix::fs::symlink(root.join("bin/conda"), "links/conda").unwrap();
+        assert_eq!(locate_conda_root().unwrap(), root);
     }
 
     #[test]
     fn test_runner_command_sources_conda_init_and_quotes_env() {
-        let tempdir = tempfile::tempdir().unwrap();
-        let root = make_fake_conda_root(tempdir.path(), "");
+        if !enter_with_paths(&[("CONDA_EXE", "fakeroot/bin/conda")]) {
+            return;
+        }
+        let root = make_fake_conda_root("");
         let job = Job {
             conda_env: Some("myenv; printf injected".into()),
             ..job_with_command(777, "python --version")
         };
-        let command = with_conda_env_vars(
-            &[("CONDA_EXE", Some(root.join("bin/conda").to_str().unwrap()))],
-            || ProcessExecutor::build_user_command(&job),
-        )
-        .unwrap();
+        let command = ProcessExecutor::build_user_command(&job).unwrap();
         let expected_activation = format!(
             "source {} && conda activate {}",
             shell_escape::escape(
@@ -1160,7 +1135,7 @@ mod tests {
             id: 42,
             script: Some(PathBuf::from("/tmp/my script.sh").into()),
             state: JobState::Queued,
-            run_dir: PathBuf::from("/tmp"),
+            run_dir: std::env::current_dir().unwrap(),
             ..Default::default()
         };
         let command = ProcessExecutor::build_user_command(&job).unwrap();
@@ -1169,19 +1144,10 @@ mod tests {
 
     // ── live process tests (Linux) ─────────────────────────────────────────
 
-    /// Serializes live-process tests and redirects the data dir to a temp dir
-    /// so stray job logs don't pollute the real XDG data home.
-    static LIVE_PROCESS_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-    fn with_isolated_data_dir<T>(f: impl FnOnce() -> T) -> T {
-        let _guard = LIVE_PROCESS_TEST_LOCK
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let tempdir = tempfile::tempdir().unwrap();
-        std::env::set_var("XDG_DATA_HOME", tempdir.path());
-        let result = f();
-        std::env::remove_var("XDG_DATA_HOME");
-        result
+    fn with_isolated_data_dir(f: impl FnOnce()) {
+        if crate::test_support::enter() {
+            f();
+        }
     }
 
     #[test]
@@ -1288,7 +1254,11 @@ mod tests {
             }
             assert!(executor.is_running(9002, None));
 
-            executor.terminate(9002, None).unwrap();
+            let exited = executor
+                .terminate_tracked(9002, None, Some(Arc::new(Notify::new())))
+                .unwrap()
+                .unwrap();
+            assert!(!exited(), "SIGTERM alone does not confirm exit");
 
             let deadline = std::time::Instant::now() + Duration::from_secs(15);
             while std::time::Instant::now() < deadline {
@@ -1358,9 +1328,10 @@ mod tests {
 
     #[test]
     fn test_process_executor_conda_env_activation_end_to_end() {
-        with_isolated_data_dir(|| {
-            let tempdir = tempfile::tempdir().unwrap();
-            let init_extra = r#"
+        if !enter_with_paths(&[("CONDA_EXE", "fakeroot/bin/conda")]) {
+            return;
+        }
+        let init_extra = r#"
 conda() {
     if [ "${1:-}" = "activate" ]; then
         CONDA_DEFAULT_ENV="${2:-}"
@@ -1371,50 +1342,44 @@ conda() {
     return 0
 }
 "#;
-            let root = make_fake_conda_root(tempdir.path(), init_extra);
-            let exe = root.join("bin/conda");
-            let job = Job {
-                id: 9201,
-                command: Some("true".into()),
-                conda_env: Some("myenv".into()),
-                state: JobState::Queued,
-                run_dir: PathBuf::from("/tmp"),
-                ..Default::default()
-            };
+        make_fake_conda_root(init_extra);
+        let job = Job {
+            id: 9201,
+            command: Some("true".into()),
+            conda_env: Some("myenv".into()),
+            state: JobState::Queued,
+            run_dir: std::env::current_dir().unwrap(),
+            ..Default::default()
+        };
 
-            let result = with_conda_env_vars(&[("CONDA_EXE", Some(exe.to_str().unwrap()))], || {
-                let executor = ProcessExecutor::new();
-                executor.execute(&job).unwrap();
+        let executor = ProcessExecutor::new();
+        executor.execute(&job).unwrap();
 
-                let deadline = std::time::Instant::now() + Duration::from_secs(15);
-                let result = loop {
-                    if let Some(result) = executor
-                        .collect_finished()
-                        .into_iter()
-                        .find(|result| result.job_id == job.id)
-                    {
-                        break result;
-                    }
-                    assert!(
-                        std::time::Instant::now() < deadline,
-                        "runner did not finish"
-                    );
-                    std::thread::sleep(Duration::from_millis(50));
-                };
+        let deadline = std::time::Instant::now() + Duration::from_secs(15);
+        let result = loop {
+            if let Some(result) = executor
+                .collect_finished()
+                .into_iter()
+                .find(|result| result.job_id == job.id)
+            {
+                break result;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "runner did not finish"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        };
 
-                let log =
-                    fs::read_to_string(gflow::paths::get_log_file_path(job.id).unwrap()).unwrap();
-                assert!(
-                    log.contains("FAKE_CONDA_ACTIVATED myenv"),
-                    "conda env was not activated in the runner; log: {log}"
-                );
-                executor.cleanup(&job);
-                result
-            });
+        let log = fs::read_to_string(gflow::paths::get_log_file_path(job.id).unwrap()).unwrap();
+        assert!(
+            log.contains("FAKE_CONDA_ACTIVATED myenv"),
+            "conda env was not activated in the runner; log: {log}"
+        );
+        executor.cleanup(&job);
 
-            assert_eq!(result.exit_code, Some(0));
-            assert!(result.succeeded());
-        })
+        assert_eq!(result.exit_code, Some(0));
+        assert!(result.succeeded());
     }
 
     #[test]
@@ -1424,7 +1389,7 @@ conda() {
             let job = Job {
                 id: 9202,
                 state: JobState::Queued,
-                run_dir: PathBuf::from("/tmp"),
+                run_dir: std::env::current_dir().unwrap(),
                 ..Default::default()
             };
             let error = executor.execute(&job).unwrap_err();

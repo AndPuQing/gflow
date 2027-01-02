@@ -44,13 +44,24 @@ pub async fn handle_log(
         }
     };
 
-    let mut file = std::fs::File::open(&log_path).with_context(|| {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(target_os = "linux")]
+    if client.is_shared() {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let mut file = options.open(&log_path).with_context(|| {
         format!(
             "Failed to open log file '{}' for job {}",
             log_path.display(),
             job_id
         )
     })?;
+
+    if client.is_shared() && !file.metadata()?.is_file() {
+        anyhow::bail!("Expected a regular job log");
+    }
 
     let slice = resolve_log_slice(first_lines, last_lines)?;
 

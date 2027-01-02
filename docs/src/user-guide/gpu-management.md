@@ -75,6 +75,34 @@ gqueue -s Running -f JOBID,NAME,ST,NODES,NODELIST(REASON)
 gjob show <job_id>
 ```
 
+### Backfill
+
+Suppose a four-GPU job is first in line, three GPUs are idle and the fourth
+is running a job with 20 minutes left on its time limit. A lower-ranked job
+with a ten-minute limit can use an idle GPU now.
+
+```bash
+gbatch -g 1 --time 00:10:00 python evaluate.py
+```
+
+A 30-minute job or one without a limit waits if it would delay the four-GPU
+job. `gqueue` shows `May delay #42` when job 42 is being protected. Use a realistic
+`--time` because gflow enforces the limit. When the scheduler needs a GPU
+held by a job without a time limit, it starts saving free GPUs after a
+[configurable grace period](configuration.md#multi-gpu-backfill).
+
+Each scheduling pass protects at most one eligible multi-GPU job in the
+existing queue order. The estimate uses running jobs' start times and limits.
+A priority change, an early finish, a delayed exit or external GPU use can
+change the actual start time. Jobs keep their GPUs until the normal release
+and availability checks pass.
+
+The scheduler checks each new GPU job and the protected job against other
+users' `gctl reserve` bookings for the entire projected run. Jobs can finish
+exactly when a booking starts, or use other GPUs if enough capacity remains.
+Jobs without a time limit have no assumed end. Creating a booking does not
+interrupt jobs that are already running.
+
 ### Shared GPU Mode
 
 Use shared mode when you want multiple jobs to co-locate on one physical GPU.
@@ -127,21 +155,27 @@ See also: [Configuration -> GPU Selection](./configuration#gpu-selection).
 
 ## Choose GPU Allocation Strategy
 
-When multiple GPUs are available for a job, you can choose how gflow selects them:
+The default `topology` strategy picks a well-connected set of available GPUs. For example, suppose GPU 0 is busy, GPUs 1 and 2 span NUMA nodes, and GPUs 2 and 3 share a PCIe switch. Then `gbatch -g 2 python train.py` gets GPUs 2 and 3.
 
-- `sequential` (default): picks lower indices first.
-- `random`: randomizes GPU selection order.
+At startup, `gflowd` queries NVML for bidirectional NVLink support and, on Linux, PCIe and NUMA distances. After applying device restrictions, reservations, occupancy and memory limits, the scheduler compares all pairs in each group. It minimizes unknown paths first, then cross-NUMA paths, then progressively favors closer PCIe connections and NVLink. Jobs never wait for a better topology.
+
+When placements are equally good for the current job, the scheduler tries to keep well-connected GPUs together for later jobs. For example, if GPUs 0 and 1 share a NUMA node and GPU 2's only local peer is busy, a single-GPU job takes GPU 2. A two-GPU job can then run on GPUs 0 and 1.
+
+For a tie, including single-GPU requests, `--shared` jobs reuse compatible GPUs with enough free VRAM first. The scheduler then preserves as many links between eligible idle GPUs as possible, starting with NVLink and working down to slower connections. Lower indices break remaining ties. If topology data is unavailable, only the sharing and index preferences apply.
+
+With up to 16 eligible GPUs, the scheduler searches for the best group across all combinations. On larger sets it starts with the closest pair and adds the GPU with the best connections to the group at each step. Topology estimates communication distance. Actual throughput also depends on bandwidth and the training framework.
+
+Explicit `sequential` (lowest indices first) and `random` (shuffled indices) settings still apply. To enable topology selection in an existing config, set the following option.
 
 ```toml
 [daemon]
-gpu_allocation_strategy = "sequential"
-# gpu_allocation_strategy = "random"
+gpu_allocation_strategy = "topology"
 ```
 
-Or override on daemon startup:
+You can override the config when starting the daemon.
 
 ```bash
-gflowd up --gpu-allocation-strategy random
+gflowd up --gpu-allocation-strategy topology
 ```
 
 ## Troubleshooting

@@ -55,6 +55,8 @@ pub enum JobState {
     Cancelled,
     #[strum(to_string = "Timeout", serialize = "TO", serialize = "to")]
     Timeout,
+    #[strum(to_string = "Unknown", serialize = "UN", serialize = "un")]
+    Unknown,
 }
 
 #[derive(Debug, Deserialize, Serialize, Clone, Copy, PartialEq, Eq)]
@@ -83,6 +85,10 @@ pub enum JobStateReason {
     DependencyFailed(u32),
     SystemError(CompactString),
     WaitingForOffHours,
+    #[serde(alias = "WaiterDetached")]
+    RunnerDetached,
+    /// Starting this job now could delay the indicated higher-ranked job.
+    WaitingForBackfill(u32),
 }
 
 impl fmt::Display for JobStateReason {
@@ -100,6 +106,8 @@ impl fmt::Display for JobStateReason {
             JobStateReason::DependencyFailed(job_id) => {
                 write!(f, "DependencyFailed:{}", job_id)
             }
+            JobStateReason::RunnerDetached => write!(f, "Detached"),
+            JobStateReason::WaitingForBackfill(id) => write!(f, "Backfill:{id}"),
             JobStateReason::SystemError(msg) => write!(f, "SystemError:{}", msg),
         }
     }
@@ -115,6 +123,7 @@ impl JobState {
             JobState::Failed => "F",
             JobState::Cancelled => "CA",
             JobState::Timeout => "TO",
+            JobState::Unknown => "UN",
         }
     }
 
@@ -131,6 +140,7 @@ impl JobState {
                 | (Queued, Cancelled)
                 | (Running, Cancelled)
                 | (Running, Timeout)
+                | (Running, Unknown)
         )
     }
 
@@ -149,6 +159,7 @@ impl JobState {
         JobState::Failed,
         JobState::Cancelled,
         JobState::Timeout,
+        JobState::Unknown,
     ];
 
     pub fn active_states() -> &'static [JobState] {

@@ -2,6 +2,8 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
 mod completion;
+#[cfg(target_os = "linux")]
+pub(crate) mod shared;
 
 pub mod gbatch;
 pub mod gcancel;
@@ -47,6 +49,10 @@ pub async fn dispatch(argv: Vec<OsString>) -> anyhow::Result<()> {
     };
 
     match program.to_string_lossy().as_ref() {
+        #[cfg(target_os = "linux")]
+        "_runner" => shared::runner::run().await,
+        #[cfg(target_os = "linux")]
+        "_exec" => shared::exec::run(&argv[1..]).await,
         "gbatch" => gbatch::run(argv).await,
         "gcancel" => gcancel::run(argv).await,
         "gctl" => gctl::run(argv).await,
