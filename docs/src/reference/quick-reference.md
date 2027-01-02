@@ -4,7 +4,7 @@
 
 ```bash
 gflowd init
-gflowd start       # systemd user service → tmux → direct process
+gflowd start       # systemd user service → direct process (flock)
 gflowd status
 gflowd stop
 gflowd restart

@@ -25,12 +25,12 @@ gflowd start
 ```
 
 ::: tip
-`gflowd start` 会按 systemd user service（已安装时）→ tmux → 直接进程的顺序
+`gflowd start` 会按 systemd user service（已安装时）→ 直接进程（`flock`）的顺序
 自动选择托管方式，无需关心 daemon 由谁托管。
 :::
 
 ::: warning
-如果 `gflowd start` 失败，先检查 `tmux`（或先用 `gflowd service install`
+如果 `gflowd start` 失败，先检查 `logs/daemon.out.log`（或先用 `gflowd service install`
 安装 systemd user service）。
 :::
 

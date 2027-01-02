@@ -11,20 +11,20 @@ On a shared Linux workstation, each user installs `runqd`. A trusted user runs `
 ## Prerequisites
 
 - **Operating System**: Linux
-- **tmux**: Required for the default job executor and for `gflowd up`/attach workflows. The tmux-free `process` executor remains available as an opt-in via `[executor] type = "process"`
+- **tmux**: Required for the default job executor and attach workflows (the daemon itself runs under systemd or as a direct process). The tmux-free `process` executor remains available as an opt-in via `[executor] type = "process"`
 - **NVIDIA GPU / drivers**: Only required for GPU scheduling
 
 ### Installing Prerequisites
 
 ::: code-group
 ```bash [Ubuntu/Debian]
-# tmux is required for the default tmux job executor and tmux-hosted daemon
+# tmux is required for the default tmux job executor
 sudo apt-get update
 sudo apt-get install tmux
 ```
 
 ```bash [Fedora/RHEL]
-# tmux is required for the default tmux job executor and tmux-hosted daemon
+# tmux is required for the default tmux job executor
 sudo dnf install tmux
 ```
 :::
@@ -130,7 +130,8 @@ If the commands work and `gflowd --version` prints a version, the install is com
 Job execution no longer requires tmux: the daemon spawns each job as a detached
 child process group and redirects its output to `logs/<job_id>.log`.
 `gflowd start` hosts the daemon via the systemd user service when installed,
-otherwise in tmux when available, otherwise as a direct detached process.
+otherwise as a direct detached process backed by an exclusive `flock`.
+Legacy `gflow_server` tmux sessions are still recognized by `status` and `down`.
 
 ```bash
 # Optional: create a default config

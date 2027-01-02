@@ -6,7 +6,7 @@
 
 ## 建立队列
 
-Bob 和 Alice 分别执行 `uv tool install runqd`。默认执行器还需要 tmux。若已运行个人调度器，先等任务结束，再运行 `gflowd down`。已开启个人服务自启的用户可通过 `gflowd service uninstall` 关闭自启。个人队列和共享队列分别保存历史记录。
+Bob 和 Alice 分别执行 `uv tool install runqd`。默认执行器还需要 tmux。若已运行个人调度器，先等任务结束，再运行 `gflowd down`。如需为共享队列开启 systemd 自启与崩溃拉起，可执行 `gflowd service install --share`（或先用 `gflowd service uninstall` 关闭个人服务自启）。个人队列和共享队列分别保存历史记录。
 
 ```bash
 # Bob 启动共享调度器
@@ -85,7 +85,7 @@ gctl reserve list --active
 ## 重启和失联
 
 - 所有者用 `gflowd down` 暂停调度，用 `gflowd up` 恢复。运行中的任务继续执行，后台进程会自动重连到原账号和原队列。调度器先按 UUID 恢复 GPU 租约，再派发新任务。
-- 如果本地 `_runner` 意外退出，已启动的任务可以继续运行。失联超过 15 秒后，任务显示 `Detached`。排队和挂起的任务保留，离线时不会启动，已分配的 GPU 继续保留。下次向同一队列提交任务时会自动恢复之前的任务。需要立即恢复时，可以运行 `gbatch true` 提交一个无需 GPU 的短任务。
+- 如果本地 `_runner` 意外退出，已启动的任务可以继续运行。失联超过 15 秒后，任务显示 `Detached`。排队和挂起的任务保留，离线时不会启动，已分配的 GPU 继续保留。下次向同一队列提交任务时会自动恢复之前的任务。当系统支持 `systemd-run --user` 时，`_runner` 会作为瞬态用户服务运行（`Restart=on-failure`），异常退出后自动拉起并恢复对账。否则（或需要显式触发恢复时），成员重新执行 `gflowd join <owner>`、所有者执行 `gflowd up --share` 即可幂等恢复本地执行连接。写操作（`gbatch`、`gcancel`、`gjob release`、`gjob update`）也会自动唤醒 `_runner`；`gflowd status` 会以只读方式显示 `Local runner` 状态，不会拉起它。
 - 如果跟踪某个任务的 `_exec` 也已丢失，恢复后该任务仍可能显示 `Detached`。请先确认该任务的**所有子进程**均已退出，再由管理员执行 `gctl reclaim <job_id>`。只有 NVML 确认每张卡都空闲时才能回收，任务会标为 `Unknown`，不会自动重试。
 - `gflowd leave` 让本机 CLI 切回个人模式，保留成员资格和已有任务。已有的 `_runner` 仍会连接原调度器，直到任务结算。所有者需先停止共享调度器。再次加入即可使用原队列。
 - 共享协议 v4 使用双向连接，不支持与旧版混用。从旧版共享协议升级前，请先完成或取消所有任务，停止共享调度器，各账号分别运行 `uv tool upgrade runqd`，再由所有者启动调度器。

@@ -6,7 +6,7 @@ Use one shared queue for everyone scheduling the same GPUs. Each person installs
 
 ## Set up the queue
 
-Both Bob and Alice run `uv tool install runqd`. The default executor also needs tmux. If you already run a personal scheduler, let its jobs finish and run `gflowd down` before switching. Disable personal auto-start with `gflowd service uninstall` if you enabled it. Personal and shared queues keep separate histories.
+Both Bob and Alice run `uv tool install runqd`. The default executor also needs tmux. If you already run a personal scheduler, let its jobs finish and run `gflowd down` before switching. If you want systemd auto-start for the shared queue, run `gflowd service install --share` (or disable personal auto-start with `gflowd service uninstall`). Personal and shared queues keep separate histories.
 
 ```bash
 # Bob starts the scheduler
@@ -87,7 +87,7 @@ gctl reserve list --active
 ## Restarts and disconnects
 
 - The owner uses `gflowd down` and `gflowd up` to stop and resume scheduling. Running jobs continue. Each local runner reconnects to the original owner and queue. The scheduler restores GPU leases by UUID before dispatching new jobs.
-- If your local `_runner` exits unexpectedly, running jobs can continue. Jobs show `Detached` after 15 seconds without contact. Pending and held jobs stay in the queue and cannot start while offline. Assigned jobs keep their GPU leases. Your next submission to the same queue automatically recovers your jobs. To trigger recovery immediately, submit a short CPU-only job with `gbatch true`.
+- If your local `_runner` exits unexpectedly, running jobs can continue. Jobs show `Detached` after 15 seconds without contact. Pending and held jobs stay in the queue and cannot start while offline. Assigned jobs keep their GPU leases. Your next submission to the same queue automatically recovers your jobs. When `systemd-run --user` is available, `_runner` runs as a transient user service with `Restart=on-failure` and reconnects automatically after crashes. Otherwise (or to trigger recovery explicitly), rerun `gflowd join <owner>` as a member or `gflowd up --share` as the owner. Write operations (`gbatch`, `gcancel`, `gjob release`, `gjob update`) also wake `_runner` automatically, while `gflowd status` reports `Local runner` state without starting it.
 - If a job's `_exec` supervisor also disappeared, the job can remain `Detached` after recovery. Confirm that **all descendants** have stopped before an admin runs `gctl reclaim <job_id>`. Reclaim requires a fresh idle NVML reading for every GPU and marks the job `Unknown` without an automatic retry.
 - `gflowd leave` switches the local CLI back to personal mode. It preserves membership and jobs. Your existing runner keeps working with the original scheduler until those jobs settle. The owner must stop the shared daemon first. Join again to use the same queue.
 - Shared protocol v4 uses bidirectional connections and requires matching versions. Before upgrading from an earlier shared protocol, finish or cancel all jobs and stop the shared scheduler. Run `uv tool upgrade runqd` in each account, then restart the scheduler.

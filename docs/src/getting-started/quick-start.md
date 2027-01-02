@@ -26,12 +26,12 @@ gflowd start
 
 ::: tip
 `gflowd start` hosts the daemon via the systemd user service when installed,
-otherwise in tmux, otherwise as a direct process — no need to worry about how.
+otherwise as a direct detached process — no need to worry about how.
 :::
 
 ::: warning
-If `gflowd start` fails, check `tmux` first (or install the systemd user
-service with `gflowd service install`).
+If `gflowd start` fails, check `logs/daemon.out.log` (or install the systemd
+user service with `gflowd service install`).
 :::
 
 Check status:

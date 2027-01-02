@@ -72,8 +72,10 @@ Options:
 
 ### `gflowd start`
 
-In personal mode the daemon automatically uses the systemd user
-service if installed, otherwise tmux, otherwise a direct detached process.
+Both personal and shared modes use the systemd user service if installed,
+otherwise a direct detached process holding an exclusive `flock` on
+`gflowd.lock`. Legacy `gflow_server` tmux sessions are still recognized by
+`gflowd status` and `gflowd down`.
 
 ```bash
 gflowd start [--share] [--gpus <indices>] [--gpu-allocation-strategy <strategy>] [--gpu-poll-interval-secs <seconds>]
@@ -83,7 +85,7 @@ gflowd start [--share] [--gpus <indices>] [--gpu-allocation-strategy <strategy>]
 
 ### `gflowd reload`
 
-Reload the personal daemon without downtime. Shared mode restarts the coordinator and local runners reconnect automatically.
+Reload the daemon (personal or shared) via `SIGUSR2` handoff so durable job runners survive; systemd-managed daemons are stopped via `SIGUSR2` and restarted via `systemctl --user start`. Legacy tmux-hosted daemons should run `gflowd restart` to migrate.
 
 ```bash
 gflowd reload [--gpus <indices>] [--gpu-allocation-strategy <strategy>] [--gpu-poll-interval-secs <seconds>]
@@ -102,7 +104,8 @@ Use this when a full restart is acceptable or needed.
 ### `gflowd status`
 
 Show whether the daemon is running, how it is hosted (systemd user service,
-tmux, or direct process), and a daemon summary (version, PID, uptime, executor,
+direct process, or legacy tmux session), the local runner state in shared mode,
+and a daemon summary (version, PID, uptime, executor,
 GPU availability) fetched from the running daemon.
 
 ```bash
@@ -147,14 +150,14 @@ The CLI remembers your choice per machine. The owner can use `gflowd up` to resu
 
 ### `gflowd service`
 
-Manage your personal systemd service.
+Manage the systemd user service (personal or shared mode).
 
 ```bash
-gflowd service install [--gpus <indices>] [--gpu-allocation-strategy <strategy>] [--gpu-poll-interval-secs <seconds>]
+gflowd service install [--share] [--gpus <indices>] [--gpu-allocation-strategy <strategy>] [--gpu-poll-interval-secs <seconds>]
 gflowd service uninstall
 ```
 
-`install` writes `~/.config/systemd/user/gflowd.service`, reloads systemd and runs `enable --now`. It requires a systemd user manager. On systems without one, run `gflowd start` to use tmux or a direct process.
+`install` writes `~/.config/systemd/user/gflowd.service` (including `--direct-internal`, and `--share-internal` when `--share` is passed), reloads systemd and runs `enable --now`. It requires a systemd user manager. On systems without one, run `gflowd start` to host the daemon as a direct process.
 
 ### `gflowd completion <shell>`
 
@@ -172,7 +175,7 @@ gflowd completion fish
 - `--gpu-allocation-strategy` accepts `topology` (default), `sequential` or `random`.
 - `--gpu-poll-interval-secs` controls how quickly unmanaged GPU occupancy changes are detected.
 - `gflowd start`, `reload`, and `restart` all accept the same GPU-related overrides.
-- In direct-process mode (no systemd, no tmux), the daemon holds an exclusive
+- The daemon always holds an exclusive
   `flock` on `gflowd.lock` in the runtime directory. The lock is both mutual
   exclusion (a duplicate `up` is refused) and a crash-safe liveness signal: it
   is released automatically when the daemon exits, so `status` never reports a

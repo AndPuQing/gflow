@@ -72,8 +72,8 @@ gflowd init [--yes] [--force] [--advanced] [--gpus <indices>] [--host <host>] [-
 
 ### `gflowd start`
 
-个人模式下启动守护进程时，已安装 systemd user service 则走 systemd，
-否则用 tmux，否则直接以独立进程方式启动。
+个人模式与共享模式启动守护进程时，已安装 systemd user service 则走 systemd，
+否则直接以持 `flock` 锁的独立进程启动（`status`/`down` 仍兼容历史 `gflow_server` tmux 会话）。
 
 ```bash
 gflowd start [--share] [--gpus <indices>] [--gpu-allocation-strategy <strategy>] [--gpu-poll-interval-secs <seconds>]
@@ -83,7 +83,7 @@ gflowd start [--share] [--gpus <indices>] [--gpu-allocation-strategy <strategy>]
 
 ### `gflowd reload`
 
-个人模式支持无停机重载。共享模式会重启调度器，各用户的 `_runner` 会自动重连。
+通过 `SIGUSR2` 交接重载守护进程（同时支持个人与共享模式），持久作业 runner 会保留；systemd 托管模式下发送 `SIGUSR2` 退出后再通过 `systemctl --user start` 启动。历史 tmux 托管的守护进程请执行 `gflowd restart` 迁移。
 
 ```bash
 gflowd reload [--gpus <indices>] [--gpu-allocation-strategy <strategy>] [--gpu-poll-interval-secs <seconds>]
@@ -101,8 +101,8 @@ gflowd restart [--gpus <indices>] [--gpu-allocation-strategy <strategy>] [--gpu-
 
 ### `gflowd status`
 
-显示守护进程是否在运行，以及当前托管方式（systemd user service、tmux 或
-直接进程），并展示从运行中的守护进程获取的摘要（版本、PID、运行时长、
+显示守护进程是否在运行、当前托管方式（systemd user service、直接进程或
+历史 tmux 会话）、共享模式下的本地 `_runner` 状态，并展示从运行中的守护进程获取的摘要（版本、PID、运行时长、
 执行器、GPU 可用情况）。
 
 ```bash
@@ -147,14 +147,14 @@ CLI 按主机记住选择。所有者之后可直接用 `gflowd up` 恢复共享
 
 ### `gflowd service`
 
-管理个人的 systemd 用户服务。
+管理 systemd 用户服务（同时支持个人模式与 `--share` 共享模式）。
 
 ```bash
-gflowd service install [--gpus <indices>] [--gpu-allocation-strategy <strategy>] [--gpu-poll-interval-secs <seconds>]
+gflowd service install [--share] [--gpus <indices>] [--gpu-allocation-strategy <strategy>] [--gpu-poll-interval-secs <seconds>]
 gflowd service uninstall
 ```
 
-`install` 会写入 `~/.config/systemd/user/gflowd.service`、重载 systemd 并执行 `enable --now`。它需要 systemd 用户管理器。没有用户管理器时，可用 `gflowd start` 通过 tmux 或直接进程启动。
+`install` 会写入 `~/.config/systemd/user/gflowd.service`（始终包含 `--direct-internal`，指定 `--share` 时附加 `--share-internal`）、重载 systemd 并执行 `enable --now`。它需要 systemd 用户管理器。没有用户管理器时，可用 `gflowd start` 以直接进程启动。
 
 ### `gflowd completion <shell>`
 
@@ -172,7 +172,7 @@ gflowd completion fish
 - `--gpu-allocation-strategy` 可选 `topology`（默认）、`sequential` 或 `random`。
 - `--gpu-poll-interval-secs` 控制检测非 gflow GPU 占用变化的速度。
 - `start`、`reload`、`restart` 三个子命令都支持相同的 GPU 相关覆盖参数。
-- 在直接进程托管模式（无 systemd、无 tmux）下，daemon 会在运行时目录对
+- daemon 启动后会在运行时目录对
   `gflowd.lock` 持有排他 `flock`。该锁既是互斥信号（重复 `up` 会被拒绝），
   也是崩溃安全的存活信号：daemon 退出时锁会自动释放，因此 `status` 不会误报
   残留实例。锁文件同时记录 daemon 身份（`pid` + `pgid` + 进程启动时间）；

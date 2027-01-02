@@ -318,8 +318,15 @@ assert all(child.wait() == 0 for child in children)
     assert pid("alice", "_runner") == runner
     os.kill(runner, signal.SIGKILL)
     wait(lambda: not pids("alice", "_runner"), "exit before recovery")
-    cli("alice", "gbatch", "true")
+    status = cli("alice", "gflowd", "status")
+    assert "Local runner: Not running" in status
+    assert "gflowd join bob" in status
+    assert not pids("alice", "_runner")
+    joined = cli("alice", "gflowd", "join", "bob")
+    assert "Triggered local runner recovery" in joined
+    wait(lambda: bool(pids("alice", "_runner")), "runner recovered by join")
     cli("alice", "gcancel", "18")
+    cli("alice", "gbatch", "true")
     expect(18, "Cancelled")
     assert not alive(first) and alive(second)
     cli("alice", "gcancel", "19")
