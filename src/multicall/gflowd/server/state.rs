@@ -2,7 +2,8 @@ use super::super::events::EventBus;
 use super::super::scheduler_runtime::SharedState;
 use super::super::state_saver::StateSaverHandle;
 use axum::{
-    http::StatusCode,
+    extract::FromRequestParts,
+    http::{request::Parts, StatusCode},
     response::{IntoResponse, Response},
     Json,
 };
@@ -34,7 +35,35 @@ impl ServerState {
     }
 }
 
-pub(super) async fn reject_if_read_only(server_state: &ServerState) -> Option<Response> {
+/// Extractor guaranteeing the daemon is writable (persistence available).
+///
+/// Handlers that mutate scheduler state extract `WritableState` instead of
+/// `State<ServerState>` so read-only enforcement cannot be forgotten on a new route.
+pub(super) struct WritableState(pub(super) ServerState);
+
+impl std::ops::Deref for WritableState {
+    type Target = ServerState;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl FromRequestParts<ServerState> for WritableState {
+    type Rejection = Response;
+
+    async fn from_request_parts(
+        _parts: &mut Parts,
+        state: &ServerState,
+    ) -> Result<Self, Self::Rejection> {
+        if let Some(rejection) = reject_if_read_only(state).await {
+            return Err(rejection);
+        }
+        Ok(Self(state.clone()))
+    }
+}
+
+async fn reject_if_read_only(server_state: &ServerState) -> Option<Response> {
     let state = server_state.scheduler.read().await;
     if state.can_mutate() {
         return None;

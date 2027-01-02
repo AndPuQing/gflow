@@ -1,4 +1,4 @@
-use super::super::state::{reject_if_read_only, ServerState};
+use super::super::state::{ServerState, WritableState};
 use crate::multicall::gflowd::events::SchedulerEvent;
 use axum::{
     extract::State,
@@ -27,14 +27,11 @@ pub(in crate::multicall::gflowd::server) struct GpuProcessOverrideRequest {
     pid: u32,
 }
 
-#[axum::debug_handler]
+#[axum::debug_handler(state = ServerState)]
 pub(in crate::multicall::gflowd::server) async fn set_allowed_gpus(
-    State(server_state): State<ServerState>,
+    WritableState(server_state): WritableState,
     Json(request): Json<SetGpusRequest>,
 ) -> Response {
-    if let Some(resp) = reject_if_read_only(&server_state).await {
-        return resp;
-    }
     let mut state = server_state.scheduler.write().await;
 
     // Validate GPU indices
@@ -76,15 +73,11 @@ pub(in crate::multicall::gflowd::server) async fn set_allowed_gpus(
         .into_response()
 }
 
-#[axum::debug_handler]
+#[axum::debug_handler(state = ServerState)]
 pub(in crate::multicall::gflowd::server) async fn ignore_gpu_process(
-    State(server_state): State<ServerState>,
+    WritableState(server_state): WritableState,
     Json(request): Json<GpuProcessOverrideRequest>,
 ) -> Response {
-    if let Some(resp) = reject_if_read_only(&server_state).await {
-        return resp;
-    }
-
     let result = crate::multicall::gflowd::scheduler_runtime::ignore_gpu_process_async(
         &server_state.scheduler,
         request.gpu_index,
@@ -122,15 +115,11 @@ pub(in crate::multicall::gflowd::server) async fn ignore_gpu_process(
     }
 }
 
-#[axum::debug_handler]
+#[axum::debug_handler(state = ServerState)]
 pub(in crate::multicall::gflowd::server) async fn unignore_gpu_process(
-    State(server_state): State<ServerState>,
+    WritableState(server_state): WritableState,
     Json(request): Json<GpuProcessOverrideRequest>,
 ) -> Response {
-    if let Some(resp) = reject_if_read_only(&server_state).await {
-        return resp;
-    }
-
     let (removed, available_after) =
         match crate::multicall::gflowd::scheduler_runtime::unignore_gpu_process_async(
             &server_state.scheduler,

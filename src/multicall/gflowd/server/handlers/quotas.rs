@@ -1,4 +1,4 @@
-use super::super::state::{reject_if_read_only, ServerState};
+use super::super::state::{ServerState, WritableState};
 use crate::multicall::gflowd::events::SchedulerEvent;
 use axum::{
     extract::{Query, State},
@@ -43,13 +43,9 @@ pub(in crate::multicall::gflowd::server) struct SetQuotaRequest {
 
 /// `PUT /quotas` — merge a runtime override (persisted in daemon state).
 pub(in crate::multicall::gflowd::server) async fn set_quota(
-    State(server_state): State<ServerState>,
+    WritableState(server_state): WritableState,
     Json(request): Json<SetQuotaRequest>,
 ) -> Response {
-    if let Some(resp) = reject_if_read_only(&server_state).await {
-        return resp;
-    }
-
     if request.scope.is_named() {
         let valid_name = request
             .name
@@ -111,13 +107,9 @@ pub(in crate::multicall::gflowd::server) struct DeleteQuotaQuery {
 
 /// `DELETE /quotas?scope=user&name=alice` — remove a runtime override entry.
 pub(in crate::multicall::gflowd::server) async fn delete_quota(
-    State(server_state): State<ServerState>,
+    WritableState(server_state): WritableState,
     Query(query): Query<DeleteQuotaQuery>,
 ) -> Response {
-    if let Some(resp) = reject_if_read_only(&server_state).await {
-        return resp;
-    }
-
     if query.scope.is_named() && query.name.as_ref().is_some_and(|n| n.trim().is_empty()) {
         return (
             StatusCode::BAD_REQUEST,

@@ -1,5 +1,5 @@
 use super::super::shared::Peer;
-use super::super::state::{reject_if_read_only, ServerState};
+use super::super::state::{ServerState, WritableState};
 use crate::multicall::gflowd::events::SchedulerEvent;
 use axum::Extension;
 use axum::{
@@ -150,14 +150,11 @@ pub(in crate::multicall::gflowd::server) async fn list_jobs(
     Ok(response)
 }
 
-#[axum::debug_handler]
+#[axum::debug_handler(state = ServerState)]
 pub(in crate::multicall::gflowd::server) async fn create_job(
-    State(server_state): State<ServerState>,
+    WritableState(server_state): WritableState,
     Json(input): Json<Job>,
 ) -> Response {
-    if let Some(resp) = reject_if_read_only(&server_state).await {
-        return resp;
-    }
     tracing::info!(
         user = %input.submitted_by,
         gpus = input.gpus,
@@ -247,15 +244,12 @@ pub(in crate::multicall::gflowd::server) async fn create_job(
         .into_response()
 }
 
-#[axum::debug_handler]
+#[axum::debug_handler(state = ServerState)]
 pub(in crate::multicall::gflowd::server) async fn create_jobs_batch(
-    State(server_state): State<ServerState>,
+    WritableState(server_state): WritableState,
     peer: Option<Extension<Peer>>,
     Json(batch): Json<JobBatch>,
 ) -> Response {
-    if let Some(resp) = reject_if_read_only(&server_state).await {
-        return resp;
-    }
     let (mut input, shared) = match (peer, batch) {
         (None, JobBatch::Personal(jobs)) => (jobs, None),
         (Some(Extension(peer)), JobBatch::Shared { jobs, environment }) => {
@@ -418,14 +412,11 @@ pub(in crate::multicall::gflowd::server) async fn get_job(
     Ok(Json(job))
 }
 
-#[axum::debug_handler]
+#[axum::debug_handler(state = ServerState)]
 pub(in crate::multicall::gflowd::server) async fn finish_job(
-    State(server_state): State<ServerState>,
+    WritableState(server_state): WritableState,
     Path(id): Path<u32>,
 ) -> Response {
-    if let Some(resp) = reject_if_read_only(&server_state).await {
-        return resp;
-    }
     tracing::info!(job_id = id, "Finishing job");
 
     let (success, gpu_ids, memory_mb) = {
@@ -460,14 +451,11 @@ pub(in crate::multicall::gflowd::server) async fn finish_job(
     }
 }
 
-#[axum::debug_handler]
+#[axum::debug_handler(state = ServerState)]
 pub(in crate::multicall::gflowd::server) async fn fail_job(
-    State(server_state): State<ServerState>,
+    WritableState(server_state): WritableState,
     Path(id): Path<u32>,
 ) -> Response {
-    if let Some(resp) = reject_if_read_only(&server_state).await {
-        return resp;
-    }
     tracing::info!(job_id = id, "Failing job");
 
     let (_success, gpu_ids, memory_mb) = {
@@ -501,14 +489,11 @@ pub(in crate::multicall::gflowd::server) async fn fail_job(
     }
 }
 
-#[axum::debug_handler]
+#[axum::debug_handler(state = ServerState)]
 pub(in crate::multicall::gflowd::server) async fn cancel_job(
-    State(server_state): State<ServerState>,
+    WritableState(server_state): WritableState,
     Path(id): Path<u32>,
 ) -> Response {
-    if let Some(resp) = reject_if_read_only(&server_state).await {
-        return resp;
-    }
     tracing::info!(job_id = id, "Cancelling job");
 
     let (_success, gpu_ids, memory_mb) = {
@@ -553,14 +538,11 @@ pub(in crate::multicall::gflowd::server) async fn cancel_job(
     }
 }
 
-#[axum::debug_handler]
+#[axum::debug_handler(state = ServerState)]
 pub(in crate::multicall::gflowd::server) async fn hold_job(
-    State(server_state): State<ServerState>,
+    WritableState(server_state): WritableState,
     Path(id): Path<u32>,
 ) -> Response {
-    if let Some(resp) = reject_if_read_only(&server_state).await {
-        return resp;
-    }
     tracing::info!(job_id = id, "Holding job");
 
     let success = {
@@ -588,15 +570,12 @@ pub(in crate::multicall::gflowd::server) struct ReleaseQuery {
     pub at: Option<i64>,
 }
 
-#[axum::debug_handler]
+#[axum::debug_handler(state = ServerState)]
 pub(in crate::multicall::gflowd::server) async fn release_job(
-    State(server_state): State<ServerState>,
+    WritableState(server_state): WritableState,
     Path(id): Path<u32>,
     Query(query): Query<ReleaseQuery>,
 ) -> Response {
-    if let Some(resp) = reject_if_read_only(&server_state).await {
-        return resp;
-    }
     tracing::info!(job_id = id, at = ?query.at, "Releasing job");
 
     let success = {
@@ -634,15 +613,12 @@ pub(in crate::multicall::gflowd::server) async fn release_job(
     }
 }
 
-#[axum::debug_handler]
+#[axum::debug_handler(state = ServerState)]
 pub(in crate::multicall::gflowd::server) async fn update_job(
-    State(server_state): State<ServerState>,
+    WritableState(server_state): WritableState,
     Path(id): Path<u32>,
     Json(request): Json<UpdateJobRequest>,
 ) -> Response {
-    if let Some(resp) = reject_if_read_only(&server_state).await {
-        return resp;
-    }
     tracing::info!(job_id = id, "Updating job parameters");
 
     let result = {
@@ -720,15 +696,12 @@ pub(in crate::multicall::gflowd::server) struct SetGroupMaxConcurrencyRequest {
 
 pub(crate) use gflow::client::UpdateJobRequest;
 
-#[axum::debug_handler]
+#[axum::debug_handler(state = ServerState)]
 pub(in crate::multicall::gflowd::server) async fn set_group_max_concurrency(
-    State(server_state): State<ServerState>,
+    WritableState(server_state): WritableState,
     Path(group_id): Path<String>,
     Json(request): Json<SetGroupMaxConcurrencyRequest>,
 ) -> Response {
-    if let Some(resp) = reject_if_read_only(&server_state).await {
-        return resp;
-    }
     tracing::info!(
         group_id = %group_id,
         max_concurrent = request.max_concurrent,
