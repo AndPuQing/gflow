@@ -1117,14 +1117,9 @@ async fn process_executor_runs_job_without_tmux() {
         Some(response.run_name.as_str())
     );
 
-    // The scheduler sets Running before spawning the process. Wait for
-    // the actual payload before probing process liveness.
-    wait_for_log_contains(
-        &sandbox.log_path(response.id),
-        "process-started",
-        Duration::from_secs(10),
-    )
-    .await;
+    // The payload can write to the log before the daemon publishes the
+    // runner metadata used by the liveness check.
+    wait_for_runner_pid(&sandbox.data_dir(), response.id, Duration::from_secs(10)).await;
     let started = client.get_job(response.id).await.unwrap().unwrap();
     assert_eq!(started.alive, Some(true), "running job should be alive");
     let info = client.get_info().await.unwrap();
@@ -1132,6 +1127,12 @@ async fn process_executor_runs_job_without_tmux() {
 
     // The process executor must not create a tmux session for the job.
     assert!(!is_session_exist(&response.run_name));
+    wait_for_log_contains(
+        &sandbox.log_path(response.id),
+        "process-started",
+        Duration::from_secs(10),
+    )
+    .await;
 
     let finished_job = wait_for_job_state(
         &client,
