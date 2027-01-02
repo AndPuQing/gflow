@@ -106,13 +106,13 @@ gjob release <job_ids> --at <time>
 `<job_ids>` 支持单个 ID、逗号分隔列表，以及 `1-3` 这样的区间。
 
 带 `--at <time>` 时任务会立即放回队列，但不会早于指定时间开始（延时释放）：
-任务保持 Queued（原因 `BeginTime`），到点后才可被调度。`--at` 支持
+任务保持 Queued（显示最早启动时间），到点后才可被调度。`--at` 支持
 `HH:MM[:SS]`、`YYYY-MM-DD[THH:MM[:SS]]`，或相对时间 `now+N[s|m|h|d]`（默认分钟）。
 
 ### `gjob show <job_ids>`
 
 显示任务详细信息，包括资源、依赖、时间信息和 tmux 会话名。
-调度器记录了状态原因时，`Reason` 会显示在 `State` 下方。
+`Reason` 显示本轮阻止任务启动的原因。必要时下方会补一行数字。例如 `Reason=May delay #42` 和 `Backfill=20m requested, ~12m gap at 14:00` 表示 14:00 评估时，可回填的空档估计只有 12 分钟。实际释放时间仍取决于运行中的任务。
 
 别名：`gjob s`
 

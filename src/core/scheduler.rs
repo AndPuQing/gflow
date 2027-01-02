@@ -216,6 +216,7 @@ pub struct Scheduler {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::core::job::scheduling::{Decision, QuotaResource};
     use crate::core::job::JobBuilder;
     use serde::Serialize;
     use std::collections::HashMap;
@@ -885,6 +886,159 @@ mod tests {
     }
 
     #[test]
+    fn gpu_diagnosis_distinguishes_capacity_busy_and_per_device_vram() {
+        let mut scheduler = create_single_gpu_scheduler();
+        let slot = scheduler.gpu_slots.values_mut().next().unwrap();
+        slot.total_memory_mb = Some(8192);
+        let first = JobBuilder::new()
+            .gpus(1)
+            .shared(true)
+            .gpu_memory_limit_mb(6144)
+            .priority(100)
+            .build();
+        scheduler.submit_job(first);
+        let busy = scheduler.submit_job(gpu_job("alice", 60)).0;
+        let vram = scheduler
+            .submit_job(
+                JobBuilder::new()
+                    .gpus(1)
+                    .shared(true)
+                    .gpu_memory_limit_mb(4096)
+                    .build(),
+            )
+            .0;
+        let over = scheduler.submit_job(JobBuilder::new().gpus(2).build()).0;
+        let jobs = scheduler.prepare_jobs_for_execution();
+        assert_eq!(jobs.len(), 1);
+        let decision = |id| scheduler.get_job(id).unwrap().scheduling.unwrap().decision;
+        assert_eq!(
+            decision(busy),
+            Decision::InsufficientGpus {
+                requested: 1,
+                available: 0
+            }
+        );
+        assert_eq!(
+            decision(vram),
+            Decision::InsufficientVram {
+                requested_mb: 4096,
+                available_mb: 2048
+            }
+        );
+        assert_eq!(
+            decision(over),
+            Decision::ExceedsCapacity {
+                requested: 2,
+                enabled: 1
+            }
+        );
+        scheduler.set_allowed_gpu_indices(Some(vec![]));
+        assert!(scheduler.prepare_jobs_for_execution().is_empty());
+        assert_eq!(
+            scheduler
+                .get_job(busy)
+                .unwrap()
+                .scheduling
+                .unwrap()
+                .decision,
+            Decision::ExceedsCapacity {
+                requested: 1,
+                enabled: 0
+            }
+        );
+    }
+
+    #[test]
+    fn decision_uses_first_actual_gate_and_expires_on_transition() {
+        let mut s = create_single_gpu_scheduler();
+        let group = Uuid::new_v4();
+        let grouped = || {
+            JobBuilder::new()
+                .gpus(1)
+                .group_id_uuid(Some(group))
+                .max_concurrent(Some(1))
+        };
+        s.quota_baseline.default_user.max_running_jobs = Some(1);
+        let first = s
+            .submit_job(grouped().priority(99).memory_limit_mb(4096).build())
+            .0;
+        let ram = s.submit_job(grouped().memory_limit_mb(16384).build()).0;
+        let limit = s.submit_job(grouped().build()).0;
+        let quota = s.submit_job(JobBuilder::new().gpus(1).build()).0;
+        assert_eq!(s.prepare_jobs_for_execution()[0].id, first);
+        let decision = |id| s.get_job(id).unwrap().scheduling.unwrap().decision;
+        assert_eq!(
+            decision(ram),
+            Decision::InsufficientRam {
+                requested_mb: 16384,
+                available_mb: 12288
+            }
+        );
+        assert_eq!(
+            decision(limit),
+            Decision::GroupLimit {
+                running: 1,
+                limit: 1
+            }
+        );
+        assert_eq!(
+            decision(quota),
+            Decision::QuotaReached {
+                scope: crate::core::quota::QuotaScope::User,
+                resource: QuotaResource::Jobs,
+                used: 1,
+                requested: 1,
+                limit: 1
+            }
+        );
+        s.hold_job(ram);
+        assert_eq!(
+            s.get_job(ram).unwrap().scheduling.unwrap().decision,
+            Decision::Held
+        );
+        s.release_job(ram);
+        assert!(s.get_job(ram).unwrap().scheduling.is_none());
+        s.finish_job(first);
+        assert!(s.get_job(first).unwrap().scheduling.is_none());
+    }
+
+    #[test]
+    fn scheduling_is_read_only_and_recomputed_after_dependency_changes() {
+        let mut s = create_single_gpu_scheduler();
+        let first = s.submit_job(gpu_job("alice", 100)).0;
+        let next = s
+            .submit_job(JobBuilder::new().depends_on(first).gpus(1).build())
+            .0;
+        let waiting = s.get_job(next).unwrap();
+        assert_eq!(
+            waiting.scheduling.as_ref().unwrap().decision,
+            Decision::Dependency {
+                job_id: Some(first)
+            }
+        );
+        let mut wire = serde_json::to_value(&waiting).unwrap();
+        wire["scheduling"]["summary"] = "forged".into();
+        let mut submitted: Job = serde_json::from_value(wire).unwrap();
+        assert_eq!(
+            submitted.scheduling.as_ref().unwrap().decision.to_string(),
+            "After #1"
+        );
+        submitted.depends_on = None;
+        let new_id = s.submit_job(submitted).0;
+        assert!(s.get_job(new_id).unwrap().scheduling.is_none());
+        let snapshot = rmp_serde::to_vec_named(&s).unwrap();
+        for _ in 0..3 {
+            let _ = s.jobs_as_vec();
+            let _ = s.get_job(next);
+        }
+        assert_eq!(snapshot, rmp_serde::to_vec_named(&s).unwrap());
+        assert_eq!(s.prepare_jobs_for_execution()[0].id, first);
+        s.finish_job(first);
+        assert!(s.get_job(next).unwrap().scheduling.is_none());
+        assert_eq!(s.prepare_jobs_for_execution()[0].id, next);
+    }
+
+    #[test]
     fn test_fair_share_schedules_lower_usage_user_first() {
         let mut scheduler = create_single_gpu_scheduler();
         let now = current_unix_secs();
@@ -902,6 +1056,16 @@ mod tests {
 
         let prepared = scheduler.prepare_jobs_for_execution();
         assert_eq!(prepared.len(), 1);
+        let bob_rank = prepared[0].scheduling.as_ref().unwrap().rank.unwrap();
+        let alice_rank = scheduler
+            .get_job(alice_id)
+            .unwrap()
+            .scheduling
+            .unwrap()
+            .rank
+            .unwrap();
+        assert_eq!((bob_rank.position, alice_rank.position), (1, 2));
+        assert!(bob_rank.fair_share_score > alice_rank.fair_share_score);
         assert_eq!(
             prepared[0].id, bob_id,
             "underserved user should win the only GPU"

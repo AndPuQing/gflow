@@ -4,6 +4,8 @@ use super::reservations::RunWindow;
 use super::scheduling::Usage;
 use super::*;
 use crate::config::QuotaConfig;
+use crate::core::gpu::GpuSlotReason;
+use crate::core::job::scheduling::{unix_secs, BackfillConstraint, BackfillRole, Decision};
 
 /// The last occupant determines when a GPU can be used exclusively.
 /// An unavailable lease cannot contribute to a forecast, even with a time limit.
@@ -36,6 +38,9 @@ struct GpuUse {
 /// the daemon has had a chance to create its execution lease.
 pub(super) struct Occupancy {
     gpus: HashMap<u32, GpuUse>,
+    enabled: u32,
+    unknown: u32,
+    above_threshold: u32,
     running: Vec<(u32, Release)>,
 }
 
@@ -57,8 +62,25 @@ impl Occupancy {
         let running = s.job_ids_by_state(JobState::Running).unwrap_or_default();
         let mut used = Self {
             gpus,
+            enabled: 0,
+            unknown: 0,
+            above_threshold: 0,
             running: Vec::with_capacity(running.len()),
         };
+        for slot in s.gpu_slots.values().filter(|slot| {
+            s.allowed_gpu_indices
+                .as_ref()
+                .is_none_or(|ids| ids.contains(&slot.index))
+        }) {
+            used.enabled += 1;
+            match slot.reason {
+                Some(GpuSlotReason::ProcessQueryFailed | GpuSlotReason::SampleFailed(_)) => {
+                    used.unknown += 1
+                }
+                Some(GpuSlotReason::Threshold(_)) => used.above_threshold += 1,
+                _ => {}
+            }
+        }
         for &id in running {
             if let Some((spec, rt)) = s.get_job_parts(id) {
                 used.record(rt, online(spec, rt));
@@ -110,29 +132,67 @@ impl Occupancy {
         self.gpus[&gpu].occupants.is_empty()
     }
 
-    pub(super) fn compatible(&self, gpu: u32, rt: &JobRuntime) -> bool {
-        self.gpus
-            .get(&gpu)
-            .is_some_and(|usage| usage.compatible(rt))
+    /// Count memory rejections while filtering so a busy or exclusive card
+    /// is never mistaken for a VRAM shortage.
+    pub(super) fn retain_compatible(
+        &self,
+        candidates: &mut Vec<u32>,
+        rt: &JobRuntime,
+    ) -> Option<Decision> {
+        let mut too_small = 0;
+        let mut best_rejected = 0;
+        candidates.retain(|gpu| {
+            let Some(usage) = self.gpus.get(gpu) else {
+                return false;
+            };
+            if rt.gpu_sharing_mode == GpuSharingMode::Exclusive {
+                return usage.occupants.is_empty();
+            }
+            if usage.exclusive {
+                return false;
+            }
+            if let Some((request, total)) = rt.gpu_memory_limit_mb.zip(usage.total_mb) {
+                if usage.memory_mb.saturating_add(request) > total {
+                    too_small += 1;
+                    best_rejected = best_rejected.max(total.saturating_sub(usage.memory_mb));
+                    return false;
+                }
+            }
+            true
+        });
+        let available = candidates.len() as u32;
+        let requested = rt.gpus;
+        if available >= requested {
+            return None;
+        }
+        Some(if self.enabled == 0 && self.gpus.is_empty() {
+            Decision::GpuStateUnknown
+        } else if requested > self.enabled {
+            Decision::ExceedsCapacity {
+                requested,
+                enabled: self.enabled,
+            }
+        } else if available + too_small >= requested {
+            Decision::InsufficientVram {
+                requested_mb: rt
+                    .gpu_memory_limit_mb
+                    .expect("VRAM rejection requires a limit"),
+                available_mb: best_rejected,
+            }
+        } else if self.unknown > 0 && available + self.unknown >= requested {
+            Decision::GpuStateUnknown
+        } else if self.above_threshold > 0 && available + self.above_threshold >= requested {
+            Decision::GpuThreshold
+        } else {
+            Decision::InsufficientGpus {
+                requested,
+                available,
+            }
+        })
     }
 }
 
 impl GpuUse {
-    fn compatible(&self, rt: &JobRuntime) -> bool {
-        match rt.gpu_sharing_mode {
-            GpuSharingMode::Exclusive => self.occupants.is_empty(),
-            GpuSharingMode::Shared => {
-                !self.exclusive
-                    && rt
-                        .gpu_memory_limit_mb
-                        .zip(self.total_mb)
-                        .is_none_or(|(request, total)| {
-                            self.memory_mb.saturating_add(request) <= total
-                        })
-            }
-        }
-    }
-
     fn release_for(&mut self, head: &JobRuntime) -> Option<Release> {
         self.occupants.sort_unstable();
         let last = self.occupants.last()?.0;
@@ -286,6 +346,28 @@ impl Backfill {
         })
     }
 
+    pub(super) fn protection(&self, now: SystemTime) -> BackfillRole {
+        BackfillRole::Protected {
+            estimated_ready_at: self.by.filter(|&by| by > now).map(unix_secs),
+        }
+    }
+
+    pub(super) fn blocked(
+        &self,
+        limit: Option<Duration>,
+        now: SystemTime,
+        constraint: BackfillConstraint,
+    ) -> Decision {
+        Decision::BackfillBlocked {
+            blocking_job_id: self.head,
+            requested_secs: limit.map(|d| d.as_secs()),
+            available_gap_secs: self
+                .by
+                .map(|by| by.duration_since(now).unwrap_or_default().as_secs()),
+            constraint,
+        }
+    }
+
     fn can_share(rt: &JobRuntime, free_mb: u64) -> bool {
         rt.gpu_sharing_mode == GpuSharingMode::Shared
             && rt
@@ -301,13 +383,18 @@ impl Backfill {
         id: u32,
         quotas: &QuotaConfig,
         candidates: &mut Vec<u32>,
-    ) -> bool {
+    ) -> Result<(), BackfillConstraint> {
         let (spec, head) = scheduler.get_job_parts(self.head).expect("queued head");
         let rt = scheduler.get_job_runtime(id).expect("ready job");
         let mut after = self.usage;
         after.add(scheduler, self.head, id);
-        if after.wait_reason(scheduler, quotas, spec, head).is_some() {
-            return false;
+        if let Some(reason) = after.wait_reason(scheduler, quotas, spec, head) {
+            return Err(match reason {
+                Decision::InsufficientRam { .. } => BackfillConstraint::Ram,
+                Decision::GroupLimit { .. } => BackfillConstraint::Group,
+                Decision::QuotaReached { .. } => BackfillConstraint::Quota,
+                _ => unreachable!("usage only checks RAM, group and quotas"),
+            });
         }
         // Untimed occupants have no common release time. Counting their
         // cards as spare on every pass would lend the same capacity forever.
@@ -332,7 +419,10 @@ impl Backfill {
                 true
             });
         }
-        candidates.len() >= rt.gpus as usize
+        if candidates.len() < rt.gpus as usize {
+            return Err(BackfillConstraint::GpuCapacity);
+        }
+        Ok(())
     }
 
     /// A long job and the head may each fit a count reservation alone
@@ -419,6 +509,10 @@ mod tests {
             .collect()
     }
 
+    fn decision(s: &Scheduler, id: u32) -> Decision {
+        s.get_job(id).unwrap().scheduling.unwrap().decision
+    }
+
     fn blocked_by(s: &Scheduler, id: u32, head: u32) {
         let rt = s.get_job_runtime(id).unwrap();
         assert_eq!(rt.state, JobState::Queued);
@@ -427,6 +521,9 @@ mod tests {
             Some(&JobStateReason::WaitingForBackfill(head))
         );
         assert!(rt.gpu_ids.is_none() && rt.started_at.is_none());
+        assert!(
+            matches!(decision(s, id), Decision::BackfillBlocked { blocking_job_id, .. } if blocking_job_id == head)
+        );
     }
 
     #[test]
@@ -440,6 +537,34 @@ mod tests {
         assert_eq!(dispatch(&mut s), [blocker, short]);
         blocked_by(&s, long, head);
         blocked_by(&s, untimed, head);
+        assert!(matches!(
+            s.get_job(head).unwrap().scheduling.unwrap().backfill,
+            Some(BackfillRole::Protected {
+                estimated_ready_at: Some(_)
+            })
+        ));
+        assert_eq!(
+            s.get_job(short).unwrap().scheduling.unwrap().backfill,
+            Some(BackfillRole::FitsGap {
+                protected_job_id: head
+            })
+        );
+        assert!(matches!(
+            decision(&s, long),
+            Decision::BackfillBlocked {
+                requested_secs: Some(900),
+                available_gap_secs: Some(1..=600),
+                constraint: BackfillConstraint::GpuCapacity,
+                ..
+            }
+        ));
+        assert!(matches!(
+            decision(&s, untimed),
+            Decision::BackfillBlocked {
+                requested_secs: None,
+                ..
+            }
+        ));
         s.finish_job(short).unwrap();
         // Only the time remaining counts. An overdue lease still owns its card.
         s.get_job_runtime_mut(blocker).unwrap().started_at =
@@ -447,6 +572,13 @@ mod tests {
         let late = s.submit_job(job(1, 50, Some(1)).build()).0;
         assert!(dispatch(&mut s).is_empty());
         blocked_by(&s, late, head);
+        assert!(matches!(
+            decision(&s, late),
+            Decision::BackfillBlocked {
+                available_gap_secs: Some(0),
+                ..
+            }
+        ));
         s.finish_job(blocker).unwrap();
         assert_eq!(dispatch(&mut s), [head]);
     }
@@ -474,6 +606,14 @@ mod tests {
         let pair = s.submit_job(job(2, 60, Some(120)).build()).0;
         assert_eq!(dispatch(&mut s), [single, pair]);
         blocked_by(&s, long, head);
+        assert!(matches!(
+            decision(&s, single),
+            Decision::Selected {
+                basis: crate::core::job::scheduling::PlacementBasis::PreserveLinks,
+                candidates: 3,
+                ..
+            }
+        ));
         assert_eq!(
             s.get_job_runtime(single).unwrap().gpu_ids.as_deref(),
             Some(&[2][..])
@@ -693,8 +833,16 @@ mod tests {
             )
             .0;
         assert_eq!(dispatch(&mut s), [1, cpu]);
-        for id in 3..cpu {
+        for (id, expected) in (3..cpu).zip([
+            BackfillConstraint::Quota,
+            BackfillConstraint::Quota,
+            BackfillConstraint::Group,
+            BackfillConstraint::Ram,
+        ]) {
             blocked_by(&s, id, head);
+            assert!(
+                matches!(decision(&s, id), Decision::BackfillBlocked { constraint, .. } if constraint == expected)
+            );
         }
     }
 
@@ -721,7 +869,7 @@ mod tests {
                 "external" => {
                     let slot = s.gpu_slots.get_mut("GPU-2").unwrap();
                     slot.available = false;
-                    slot.reason = Some("busy".into());
+                    slot.reason = Some(crate::core::gpu::GpuSlotReason::Unmanaged("busy".into()));
                 }
                 "quota" => s.quota_baseline.default_user.max_running_gpus = Some(2),
                 "reservation" => s.reservations.push(GpuReservation {
@@ -782,10 +930,19 @@ mod tests {
         let small = s.submit_job(job(1, 10, Some(120)).build()).0;
         assert!(dispatch(&mut s).is_empty());
         blocked_by(&s, small, first);
+        assert!(matches!(
+            decision(&s, small),
+            Decision::BackfillBlocked {
+                available_gap_secs: None,
+                ..
+            }
+        ));
         let mut restored = machine(2);
         let bytes = rmp_serde::to_vec_named(&s).unwrap();
         restored.apply_persisted_state(rmp_serde::from_slice(&bytes).unwrap());
         restored.rebuild_user_jobs_index();
+        let pending = restored.get_job(small).unwrap();
+        assert!(pending.scheduling.is_none() && pending.reason.is_none());
         for (priority, head) in [(95, second), (80, first)] {
             restored.get_job_runtime_mut(second).unwrap().priority = priority;
             restored.refresh_job_readiness(second);
@@ -885,6 +1042,38 @@ mod tests {
     }
 
     #[test]
+    fn reservation_reason_tracks_the_booking_that_prevents_admission() {
+        for spec in [GpuSpec::Indices(vec![0]), GpuSpec::Count(1)] {
+            let mut s = machine(2);
+            let id = reserve(&mut s, spec, 600, 1800);
+            let queued = s.submit_job(job(2, 100, None).build()).0;
+            let start = s.get_reservation(id).unwrap().start_time;
+            assert!(dispatch(&mut s).is_empty());
+            assert_eq!(
+                decision(&s, queued),
+                Decision::FutureReservation {
+                    reservation_id: id,
+                    start: crate::core::job::scheduling::unix_secs(start)
+                }
+            );
+            let booking = s.get_reservation_mut(id).unwrap();
+            booking.start_time = SystemTime::now() - Duration::from_secs(60);
+            let end = booking.end_time();
+            assert!(dispatch(&mut s).is_empty());
+            assert_eq!(
+                decision(&s, queued),
+                Decision::Reserved {
+                    reservation_id: id,
+                    end: crate::core::job::scheduling::unix_secs(end)
+                }
+            );
+            s.cancel_reservation(id).unwrap();
+            assert_eq!(dispatch(&mut s), [queued]);
+            assert!(matches!(decision(&s, queued), Decision::Selected { .. }));
+        }
+    }
+
+    #[test]
     fn backfill_must_end_before_an_intervening_reservation() {
         for spec in [GpuSpec::Indices(vec![1]), GpuSpec::Count(1)] {
             let mut s = machine(2);
@@ -898,6 +1087,10 @@ mod tests {
             let short = s.submit_job(job(1, 70, Some(120)).build()).0;
             assert_eq!(dispatch(&mut s), [short]);
             assert_eq!(s.get_job_runtime(crossing).unwrap().state, JobState::Queued);
+            assert!(matches!(
+                decision(&s, crossing),
+                Decision::FutureReservation { .. }
+            ));
             assert_eq!(s.get_job_runtime(head).unwrap().state, JobState::Queued);
         }
     }

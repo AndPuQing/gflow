@@ -2,7 +2,10 @@ use super::backfill::{Backfill, Occupancy};
 use super::reservations::RunWindow;
 use super::*;
 use crate::config::QuotaConfig;
-use crate::core::quota::QuotaUsage;
+use crate::core::job::scheduling::{
+    BackfillConstraint, BackfillRole, Decision, PlacementBasis, Rank, Scheduling,
+};
+use crate::core::quota::{QuotaScope, QuotaUsage};
 
 /// The resource counters relevant to one job. Use the same admission rules
 /// for the current indexes and for the forecast at the head job's start.
@@ -52,22 +55,34 @@ impl Usage {
         quotas: &QuotaConfig,
         spec: &JobSpec,
         rt: &JobRuntime,
-    ) -> Option<JobStateReason> {
-        if s.host_memory(rt) > s.total_memory_mb.saturating_sub(self.memory_mb) {
-            Some(JobStateReason::WaitingForMemory)
-        } else if rt.group_id.is_some() && rt.max_concurrent.is_some_and(|max| self.group >= max) {
-            Some(JobStateReason::WaitingForResources)
-        } else if !quotas
-            .user_limits(&spec.submitted_by)
-            .permits(self.user, rt.gpus)
-            || quotas
-                .project_limits(spec.project.as_deref())
-                .is_some_and(|limits| !limits.permits(self.project, rt.gpus))
-        {
-            Some(JobStateReason::WaitingForQuota)
-        } else {
-            None
+    ) -> Option<Decision> {
+        let requested_mb = s.host_memory(rt);
+        let available_mb = s.total_memory_mb.saturating_sub(self.memory_mb);
+        if requested_mb > available_mb {
+            return Some(Decision::InsufficientRam {
+                requested_mb,
+                available_mb,
+            });
         }
+        if let Some(limit) = rt
+            .max_concurrent
+            .filter(|&max| rt.group_id.is_some() && self.group >= max)
+        {
+            return Some(Decision::GroupLimit {
+                running: self.group,
+                limit,
+            });
+        }
+        quotas
+            .user_limits(&spec.submitted_by)
+            .blocker(QuotaScope::User, self.user, rt.gpus)
+            .or_else(|| {
+                quotas.project_limits(spec.project.as_deref())?.blocker(
+                    QuotaScope::Project,
+                    self.project,
+                    rt.gpus,
+                )
+            })
     }
 }
 
@@ -130,10 +145,11 @@ impl Scheduler {
         self.available_memory_mb = self.total_memory_mb.saturating_sub(memory_used);
     }
 
-    fn set_job_reason(&mut self, job_id: u32, reason: Option<JobStateReason>) {
+    fn record_wait(&mut self, job_id: u32, result: Scheduling) {
         if let Some(rt) = self.get_job_runtime_mut(job_id) {
-            rt.reason = reason.map(Box::new);
+            rt.record_decision(result);
         }
+        self.enqueue_if_ready(job_id);
     }
 
     /// Prepare jobs for execution by allocating resources and marking them as Running
@@ -214,25 +230,42 @@ impl Scheduler {
         // factor and re-sort the feasible set. This only reorders jobs within a
         // priority band — hard constraints (group concurrency limits,
         // reservations, memory/GPU availability) are still enforced per job below.
-        if self.fair_share_enabled {
-            let factors = self.fair_share_factors(current_unix_secs());
+        let factors = self
+            .fair_share_enabled
+            .then(|| self.fair_share_factors(current_unix_secs()));
+        if let Some(factors) = &factors {
             runnable_jobs.sort_by(|&a, &b| {
-                self.fair_share_sort_key(b, &factors)
-                    .cmp(&self.fair_share_sort_key(a, &factors))
+                self.fair_share_sort_key(b, factors)
+                    .cmp(&self.fair_share_sort_key(a, factors))
             });
         }
 
         // Recompute at each dispatch, after priority, dependencies and fair-share.
         let quotas = self.effective_quotas();
         let mut backfill: Option<Backfill> = None;
-        for job_id in runnable_jobs {
+        for (index, job_id) in runnable_jobs.into_iter().enumerate() {
             let Some((spec, rt)) = self.get_job_parts(job_id) else {
                 continue;
             };
             if !online(spec, rt) {
+                // Liveness is supplied by the daemon on reads, including its
+                // connection grace period. Do not retain a stale resource gap.
+                self.get_job_runtime_mut(job_id)
+                    .expect("queued job")
+                    .invalidate_decision();
                 self.enqueue_if_ready(job_id);
                 continue;
             }
+            let rank = Rank {
+                position: index + 1,
+                priority: rt.priority,
+                time_bonus: Self::calculate_time_bonus(&rt.time_limit),
+                fair_share_score: factors
+                    .as_ref()
+                    .map(|f| self.fair_share_sort_key(job_id, f).2),
+            };
+
+            let evaluated = |decision, now| Scheduling::evaluated(decision, now, Some(rank));
 
             if spec.off_hours
                 && !rt.time_limit.is_some_and(|limit| {
@@ -240,8 +273,7 @@ impl Scheduler {
                         && off_hours_remaining.is_some_and(|remaining| limit <= remaining)
                 })
             {
-                self.set_job_reason(job_id, Some(JobStateReason::WaitingForOffHours));
-                self.enqueue_if_ready(job_id);
+                self.record_wait(job_id, evaluated(Decision::OffHours, SystemTime::now()));
                 continue;
             }
             let required_memory = self.host_memory(rt);
@@ -249,25 +281,24 @@ impl Scheduler {
             let can_protect = backfill.is_none() && self.backfill.enabled && rt.gpus >= 2;
             // A temporary limit can clear at the same time as the blocking
             // GPUs. A job exceeding even an idle machine's limits cannot.
-            if reason.is_some()
-                && (!can_protect
+            if let Some(blocker) = reason.filter(|_| {
+                !can_protect
                     || Usage::default()
                         .wait_reason(self, &quotas, spec, rt)
-                        .is_some())
-            {
-                self.set_job_reason(job_id, reason);
-                self.enqueue_if_ready(job_id);
+                        .is_some()
+            }) {
+                self.record_wait(job_id, evaluated(blocker, SystemTime::now()));
                 continue;
             }
             let mut candidates = available_gpus.clone();
             self.reorder_usable_gpus(job_id, &mut candidates);
             candidates.dedup();
-            candidates.retain(|&gpu| used.compatible(gpu, rt));
+            let mut gpu_blocker = used.retain_compatible(&mut candidates, rt);
             let count = rt.gpus as usize;
             let waiting_for_devices = candidates.len() < count;
             let now = SystemTime::now();
             if !waiting_for_devices && count > 0 {
-                self.retain_reservable(
+                gpu_blocker = self.retain_reservable(
                     job_id,
                     RunWindow::new(now, rt.time_limit),
                     &used,
@@ -276,6 +307,10 @@ impl Scheduler {
                 );
             }
             if candidates.len() < count || reason.is_some() {
+                let blocker = reason
+                    .or(gpu_blocker)
+                    .expect("failed admission has a blocker");
+                let mut result = evaluated(blocker, now);
                 if can_protect && waiting_for_devices {
                     backfill = Backfill::plan(
                         self,
@@ -285,9 +320,9 @@ impl Scheduler {
                         off_hours_remaining,
                         &quotas,
                     );
+                    result.backfill = backfill.as_ref().map(|plan| plan.protection(now));
                 }
-                self.set_job_reason(job_id, reason.or(Some(JobStateReason::WaitingForGpu)));
-                self.enqueue_if_ready(job_id);
+                self.record_wait(job_id, result);
                 continue;
             }
 
@@ -295,44 +330,70 @@ impl Scheduler {
                 .as_mut()
                 .filter(|plan| !plan.fits_gap(rt.time_limit, now));
             if let Some(plan) = long.as_ref() {
-                if !plan.allow_long_job(self, job_id, &quotas, &mut candidates) {
-                    self.set_job_reason(
+                if let Err(constraint) = plan.allow_long_job(self, job_id, &quotas, &mut candidates)
+                {
+                    self.record_wait(
                         job_id,
-                        Some(JobStateReason::WaitingForBackfill(plan.head)),
+                        evaluated(plan.blocked(rt.time_limit, now, constraint), now),
                     );
-                    self.enqueue_if_ready(job_id);
                     continue;
                 }
             }
-            let gpus = match self.gpu_allocation_strategy {
+            let (gpus, basis) = match self.gpu_allocation_strategy {
                 GpuAllocationStrategy::Topology => {
                     self.gpu_topology
                         .select(&candidates, count, |gpu| used.is_idle(gpu))
                 }
-                _ => GpuIds::from_slice(&candidates[..count]),
+                strategy => {
+                    let basis = if count == candidates.len() {
+                        PlacementBasis::OnlyChoice
+                    } else if strategy == GpuAllocationStrategy::Random {
+                        PlacementBasis::Random
+                    } else {
+                        PlacementBasis::Sequential
+                    };
+                    (GpuIds::from_slice(&candidates[..count]), basis)
+                }
             };
             if let Some(plan) = long.as_ref() {
                 if !plan.preserves_counts(self, &used, job_id, &gpus) {
-                    self.set_job_reason(
-                        job_id,
-                        Some(JobStateReason::WaitingForBackfill(plan.head)),
-                    );
-                    self.enqueue_if_ready(job_id);
+                    let blocker = plan.blocked(rt.time_limit, now, BackfillConstraint::Reservation);
+                    self.record_wait(job_id, evaluated(blocker, now));
                     continue;
                 }
             }
             if self.transition_job_state(job_id, JobState::Running, None) == Some(true) {
+                let used_spare = long.is_some();
                 if let Some(plan) = long {
                     plan.consume(self, job_id, &gpus);
                 }
+                let strategy = self.gpu_allocation_strategy;
                 let rt = self.get_job_runtime_mut(job_id).expect("just started");
+                if count > 0 {
+                    let mut result = evaluated(
+                        Decision::Selected {
+                            strategy,
+                            basis,
+                            candidates: candidates.len(),
+                        },
+                        now,
+                    );
+                    result.backfill = backfill.as_ref().map(|plan| {
+                        let protected_job_id = plan.head;
+                        if used_spare {
+                            BackfillRole::SpareCapacity { protected_job_id }
+                        } else {
+                            BackfillRole::FitsGap { protected_job_id }
+                        }
+                    });
+                    rt.record_decision(result);
+                }
                 rt.gpu_ids = Some(gpus);
                 used.record(rt, true);
                 self.available_memory_mb -= required_memory;
                 job_ids_to_execute.push(job_id);
             } else {
-                self.set_job_reason(job_id, Some(JobStateReason::WaitingForResources));
-                self.enqueue_if_ready(job_id);
+                self.record_wait(job_id, evaluated(Decision::DispatchDeferred, now));
             }
         }
 
@@ -565,7 +626,13 @@ impl Scheduler {
         self.check_invariant();
 
         for (idx, spec) in self.job_specs.iter().enumerate() {
-            let rt = &self.job_runtimes[idx];
+            let rt = &mut self.job_runtimes[idx];
+            // A persisted resource label is from a previous pass. The
+            // readiness rebuild below restores dependency and time gates.
+            if rt.state == JobState::Queued {
+                rt.reason = None;
+                rt.scheduling = None;
+            }
 
             // Rebuild user index.
             self.user_jobs_index

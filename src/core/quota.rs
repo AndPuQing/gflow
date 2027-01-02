@@ -6,7 +6,18 @@ use serde::{Deserialize, Serialize};
 use crate::config::QuotaLimits;
 
 /// Which quota bucket an override or status entry refers to.
-#[derive(Deserialize, Serialize, Debug, Clone, Copy, PartialEq, Eq, Hash, strum::Display)]
+#[derive(
+    Deserialize,
+    Serialize,
+    schemars::JsonSchema,
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    Hash,
+    strum::Display,
+)]
 #[serde(rename_all = "snake_case")]
 #[strum(serialize_all = "snake_case")]
 pub enum QuotaScope {

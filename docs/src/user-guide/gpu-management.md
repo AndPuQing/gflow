@@ -86,7 +86,7 @@ gbatch -g 1 --time 00:10:00 python evaluate.py
 ```
 
 A 30-minute job or one without a limit waits if it would delay the four-GPU
-job. `gqueue` shows `Backfill:42` when job 42 is being protected. Use a realistic
+job. `gqueue` shows `May delay #42` when job 42 is being protected. Use a realistic
 `--time` because gflow enforces the limit. When the scheduler needs a GPU
 held by a job without a time limit, it starts saving free GPUs after a
 [configurable grace period](configuration.md#multi-gpu-backfill).

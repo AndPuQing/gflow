@@ -1,5 +1,6 @@
 use super::backfill::Occupancy;
 use super::*;
+use crate::core::job::scheduling::{unix_secs, Decision};
 use crate::core::reservation::GpuSpec;
 
 /// A job occupies the same physical devices for its entire half-open interval.
@@ -32,6 +33,20 @@ impl RunWindow {
         limit: Option<Duration>,
     ) -> Self {
         Self::new(by.unwrap_or(now).max(now), by.and(limit))
+    }
+
+    fn conflict(self, r: &GpuReservation) -> Decision {
+        if r.start_time > self.start {
+            Decision::FutureReservation {
+                reservation_id: r.id,
+                start: unix_secs(r.start_time),
+            }
+        } else {
+            Decision::Reserved {
+                reservation_id: r.id,
+                end: unix_secs(r.end_time()),
+            }
+        }
     }
 
     fn overlaps(self, r: &GpuReservation) -> bool {
@@ -228,9 +243,9 @@ impl Scheduler {
         used: &Occupancy,
         candidates: &mut Vec<u32>,
         loan: Option<(u32, &[u32])>,
-    ) {
+    ) -> Option<Decision> {
         if self.reservations.is_empty() || candidates.is_empty() {
-            return;
+            return None;
         }
         let (spec, rt) = self.get_job_parts(id).expect("queued job");
         let user = spec.submitted_by.as_str();
@@ -242,11 +257,14 @@ impl Scheduler {
         let mut own_indices = HashSet::new();
         let mut own_count = 0;
         let mut check_counts = false;
+        let mut own = None;
+        let mut conflict = None;
         for r in &bookings {
             if r.user == user {
                 // Preserve the existing owner's limits at job start. Their
                 // own later booking does not prevent them from starting now.
                 if r.is_active(window.start) {
+                    own = Some(*r);
                     match &r.gpu_spec {
                         GpuSpec::Indices(ids) => own_indices.extend(ids.iter().copied()),
                         GpuSpec::Count(n) => own_count += n,
@@ -254,7 +272,12 @@ impl Scheduler {
                 }
             } else {
                 match &r.gpu_spec {
-                    GpuSpec::Indices(ids) => candidates.retain(|gpu| !ids.contains(gpu)),
+                    GpuSpec::Indices(ids) => {
+                        candidates.retain(|gpu| !ids.contains(gpu));
+                        if candidates.len() < rt.gpus as usize && conflict.is_none() {
+                            conflict = Some(window.conflict(r));
+                        }
+                    }
                     GpuSpec::Count(_) => check_counts = true,
                 }
             }
@@ -264,8 +287,11 @@ impl Scheduler {
         } else if own_count > 0 && rt.gpus > own_count {
             candidates.clear();
         }
-        if !check_counts || candidates.len() < rt.gpus as usize {
-            return;
+        if candidates.len() < rt.gpus as usize {
+            return conflict.or_else(|| own.map(|r| window.conflict(r)));
+        }
+        if !check_counts {
+            return None;
         }
 
         // Reservations are ordered by start. Capacity can tighten only at
@@ -339,11 +365,12 @@ impl Scheduler {
                     spare -= 1;
                     true
                 });
-                if candidates.len() < rt.gpus as usize {
-                    return;
-                }
+            }
+            if candidates.len() < rt.gpus as usize {
+                return Some(window.conflict(r));
             }
         }
+        None
     }
 
     /// Reorder candidate GPU indices according to configured allocation strategy.

@@ -1,6 +1,8 @@
 use super::super::events::{EventBus, SchedulerEvent};
 use super::*;
+use gflow::core::gpu::GpuSlotReason;
 use gflow::core::gpu_allocation::GpuLink;
+use gflow::core::job::scheduling::Decision;
 use nvml_wrapper::enum_wrappers::device::{P2pCapabilitiesIndex, P2pStatus, TopologyLevel};
 
 /// Use the same handles for the UUID inventory and the topology snapshot.
@@ -76,7 +78,7 @@ pub(super) fn discover_gpus(
 /// Compute PIDs NVML reports on one GPU, or why the query failed.
 pub(super) type GpuProcessObservation = (GpuUuid, Result<Vec<u32>, String>);
 
-pub(super) type GpuAdmissionObservations = HashMap<u32, String>;
+pub(super) type GpuAdmissionObservations = HashMap<u32, GpuSlotReason>;
 
 pub(super) struct GpuSample {
     pub utilization: u32,
@@ -88,22 +90,22 @@ pub(super) struct GpuSample {
 pub(super) type FakeGpuSampler = Box<dyn Fn(u32) -> Result<GpuSample> + Send + Sync>;
 
 impl GpuSample {
-    fn check(&self, limits: GpuAdmissionConfig) -> Result<(), String> {
+    fn check(&self, limits: GpuAdmissionConfig) -> Result<(), GpuSlotReason> {
         if self.memory_total == 0 {
-            return Err("gpu_admission_sample_failed: zero total memory".into());
+            return Err(GpuSlotReason::SampleFailed("zero total memory".into()));
         }
         if self.utilization >= limits.max_utilization_percent
             || u128::from(self.memory_used) * 100
                 >= u128::from(self.memory_total) * u128::from(limits.max_memory_used_percent)
         {
-            return Err(format!(
-                "gpu_admission_threshold: utilization {}% (limit {}%), memory {}/{} bytes (limit {}%)",
+            return Err(GpuSlotReason::Threshold(format!(
+                "utilization {}% (limit {}%), memory {}/{} bytes (limit {}%)",
                 self.utilization,
                 limits.max_utilization_percent,
                 self.memory_used,
                 self.memory_total,
                 limits.max_memory_used_percent,
-            ));
+            )));
         }
         Ok(())
     }
@@ -137,17 +139,27 @@ impl SchedulerRuntime {
         })
     }
 
-    fn check_gpu_admission(&self, index: u32, limits: GpuAdmissionConfig) -> Result<(), String> {
+    fn check_gpu_admission(
+        &self,
+        index: u32,
+        limits: GpuAdmissionConfig,
+    ) -> Result<(), GpuSlotReason> {
         self.gpu_sample(index)
-            .map_err(|error| format!("gpu_admission_sample_failed: {error}"))?
+            .map_err(|error| GpuSlotReason::SampleFailed(error.to_string()))?
             .check(limits)
     }
 
-    pub(super) fn check_job_gpu_admission(&self, job: &Job) -> Result<(), String> {
+    pub(super) fn check_job_gpu_admission(&self, job: &Job) -> Result<(), Decision> {
         if let (Some(limits), Some(indices)) = (self.gpu_admission, &job.gpu_ids) {
             for &index in indices {
                 self.check_gpu_admission(index, limits)
-                    .map_err(|reason| format!("GPU {index}: {reason}"))?;
+                    .map_err(|reason| {
+                        tracing::info!(job_id = job.id, gpu = index, %reason, "GPU admission deferred launch");
+                        match reason {
+                            GpuSlotReason::Threshold(_) => Decision::GpuThreshold,
+                            _ => Decision::GpuStateUnknown,
+                        }
+                    })?;
             }
         }
         Ok(())
@@ -219,11 +231,13 @@ impl SchedulerRuntime {
                 .collect::<HashSet<_>>();
             for (uuid, slot) in self.scheduler.gpu_slots_mut() {
                 if !observed.contains(uuid) {
-                    if slot.available || slot.reason.is_none() {
+                    if slot.available
+                        || !matches!(slot.reason, Some(GpuSlotReason::ProcessQueryFailed))
+                    {
                         changes.insert(slot.index, false);
                     }
                     slot.available = false;
-                    slot.reason = Some("nvml_query_failed".to_string());
+                    slot.reason = Some(GpuSlotReason::ProcessQueryFailed);
                 }
             }
         }
@@ -269,7 +283,7 @@ impl SchedulerRuntime {
             };
 
             let was_available = slot.available;
-            let had_blocker = slot.reason.is_some();
+            let previous_blocker = slot.reason.as_ref().map(std::mem::discriminant);
             let occupied_by_exclusive = running_exclusive_gpu_indices.contains(&slot.index);
             let occupied_by_shared = running_shared_gpu_indices.contains(&slot.index);
             let slot_index = slot.index;
@@ -316,10 +330,13 @@ impl SchedulerRuntime {
 
                     if !occupied_by_exclusive && !occupied_by_shared {
                         if !is_free_in_nvml {
-                            slot.reason = Some(format_unmanaged_process_reason(&unmanaged_pids));
+                            slot.reason = Some(GpuSlotReason::Unmanaged(
+                                format_unmanaged_process_reason(&unmanaged_pids),
+                            ));
                         } else if !ignored_pids.is_empty() {
-                            slot.reason =
-                                Some(format_manual_ignore_reason(slot_index, &ignored_pids));
+                            slot.reason = Some(GpuSlotReason::Ignored(
+                                format_manual_ignore_reason(slot_index, &ignored_pids),
+                            ));
                         } else {
                             slot.reason = None;
                         }
@@ -334,17 +351,18 @@ impl SchedulerRuntime {
                         "Failed to inspect running GPU processes; keeping scheduler conservative"
                     );
                     slot.available = false;
-                    slot.reason = Some("nvml_query_failed".to_string());
+                    slot.reason = Some(GpuSlotReason::ProcessQueryFailed);
                 }
             }
 
             if let Some(reason) = admission_failures.get(&slot.index) {
                 block_gpu_admission(slot, reason);
             }
-            // An exclusive job can keep a slot unavailable throughout an
-            // NVML failure. Its eligibility for backfill still changes.
+            // A slot may remain blocked while its cause changes (external
+            // process, probe failure, load threshold). Ignore PID/value churn.
             if slot.available != was_available
-                || (!slot.available && had_blocker != slot.reason.is_some())
+                || (!slot.available
+                    && previous_blocker != slot.reason.as_ref().map(std::mem::discriminant))
             {
                 changes.insert(slot_index, slot.available);
             }
@@ -477,7 +495,7 @@ impl SchedulerRuntime {
     }
 }
 
-fn block_gpu_admission(slot: &mut GPUSlot, reason: &str) {
+fn block_gpu_admission(slot: &mut GPUSlot, reason: &GpuSlotReason) {
     if slot.available {
         slot.available = false;
         slot.reason = Some(reason.to_owned());

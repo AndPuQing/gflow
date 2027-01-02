@@ -1,3 +1,4 @@
+use super::scheduling::Scheduling;
 use super::{
     deserialize_group_id, serialize_group_id, DependencyIds, DependencyMode, GpuIds,
     GpuSharingMode, JobError, JobState, JobStateReason, Parameters,
@@ -164,7 +165,9 @@ pub struct JobRuntime {
     pub started_at: Option<SystemTime>,
     pub finished_at: Option<SystemTime>,
 
-    // Failure reason (cold - only set on failure)
+    /// Latest decision, with the existing reason as its compatibility projection.
+    #[serde(skip)]
+    pub scheduling: Option<Box<Scheduling>>,
     #[serde(default)]
     pub reason: Option<Box<JobStateReason>>,
 }
@@ -185,6 +188,7 @@ impl Default for JobRuntime {
             max_concurrent: None,
             started_at: None,
             finished_at: None,
+            scheduling: None,
             reason: None,
         }
     }
@@ -310,6 +314,8 @@ pub struct Job {
     pub off_hours: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shared: Option<Box<SharedJob>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scheduling: Option<Box<Scheduling>>,
 }
 
 #[derive(Default)]
@@ -590,6 +596,7 @@ impl JobBuilder {
             submitted_at: None,
             started_at: None,
             finished_at: None,
+            scheduling: None,
             reason: None,
             alive: None,
             scheduled_at: self.scheduled_at,
@@ -634,6 +641,7 @@ impl Default for Job {
             submitted_at: None,
             started_at: None,
             finished_at: None,
+            scheduling: None,
             reason: None,
             alive: None,
             scheduled_at: None,
@@ -650,7 +658,11 @@ impl Job {
 
     /// Create a Job from separate JobSpec and JobRuntime components
     pub fn from_parts(spec: JobSpec, runtime: JobRuntime) -> Self {
+        let scheduling = Scheduling::explicit(&spec, &runtime)
+            .map(Box::new)
+            .or(runtime.scheduling);
         Self {
+            scheduling,
             id: runtime.id,
             script: spec.script,
             command: spec.command,
@@ -732,6 +744,8 @@ impl Job {
             max_concurrent: self.max_concurrent,
             started_at: self.started_at,
             finished_at: self.finished_at,
+            // Submission and replay cannot supply a scheduling decision.
+            scheduling: None,
             reason: self.reason,
         };
 

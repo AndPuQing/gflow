@@ -1,5 +1,6 @@
 mod model;
 mod parameters;
+pub mod scheduling;
 mod state;
 
 pub use model::{

@@ -490,14 +490,17 @@ pub(super) async fn dispatch(state: &SharedState, events: &EventBus) {
     rt.mark_dirty();
     let mut grants = Vec::new();
     for mut job in jobs {
-        if rt.check_job_gpu_admission(&job).is_err() {
+        if let Err(reason) = rt.check_job_gpu_admission(&job) {
             rt.retry_gpu_admission = true;
-            rt.scheduler.defer_gpu_dispatch(job.id);
+            rt.scheduler.defer_gpu_dispatch(job.id, reason);
             continue;
         }
         if let Err(error) = rt.reserve_attempt(&mut job) {
             tracing::error!(%error, id = job.id, "Deferring incomplete assignment");
-            rt.scheduler.defer_gpu_dispatch(job.id);
+            rt.scheduler.defer_gpu_dispatch(
+                job.id,
+                gflow::core::job::scheduling::Decision::DispatchDeferred,
+            );
             continue;
         }
         grants.push(job.id);
@@ -580,6 +583,60 @@ mod tests {
         let rx = rt.attach_runner(1001, &events);
         rt.apply_reports(1001, reports, &events).await.unwrap();
         rx
+    }
+
+    #[tokio::test]
+    async fn runner_disconnection_respects_explicit_gates_and_edits_clear_old_evidence() {
+        use gflow::core::job::scheduling::Decision;
+        let dir = tempfile::tempdir().unwrap();
+        let state = runtime(dir.path(), 0);
+        let first = submit(&state).await.id;
+        let queued = submit(&state).await.id;
+        let mut rt = state.write().await;
+        let (spec, _) = rt.scheduler.get_job_parts_mut(queued).unwrap();
+        spec.submitted_at = Some(SystemTime::now() - GRACE - Duration::from_secs(1));
+        rt.scheduler.prepare_jobs_for_execution();
+        assert!(matches!(
+            rt.get_job(queued).unwrap().scheduling.unwrap().decision,
+            Decision::InsufficientGpus { .. }
+        ));
+        let observe = |rt: &SchedulerRuntime| {
+            let mut job = rt.get_job(queued).unwrap();
+            rt.annotate_lease(&mut job);
+            job.scheduling.unwrap().decision
+        };
+        assert_eq!(observe(&rt), Decision::RunnerOffline);
+        let (edited, _) = rt
+            .update_job(
+                queued,
+                gflow::client::UpdateJobRequest {
+                    gpus: Some(2),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert!(edited.scheduling.is_none() && edited.reason.is_none());
+        rt.update_job(
+            queued,
+            gflow::client::UpdateJobRequest {
+                depends_on_ids: Some(vec![first]),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            observe(&rt),
+            Decision::Dependency {
+                job_id: Some(first)
+            }
+        );
+        rt.scheduler.hold_job(queued);
+        assert_eq!(observe(&rt), Decision::Held);
+        rt.scheduler
+            .release_job_at(queued, SystemTime::now() + Duration::from_secs(3600));
+        assert!(matches!(observe(&rt), Decision::ScheduledTime { .. }));
     }
 
     async fn grant(state: &SharedState) -> LeaseReport {

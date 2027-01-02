@@ -201,6 +201,7 @@ else:
     expect(2, "Queued")
     cli("carol", "gjob", "hold", "2")
     expect(2, "Hold")
+    assert "(Held)" in cli("carol", "gqueue", "-g", "-j", "2")
     cli("bob", "gjob", "update", "2", "--command", "false", denied=True)
     cli("carol", "gjob", "update", "2", "--command", "touch replaced")
     assert not list((CAROL / ".local/share/gflow/leases").rglob("*.*"))
@@ -240,6 +241,7 @@ else:
     wait(lambda: "Detached" in cli("alice", "gjob", "show", "3"), "detached", 22)
     assert jobs()[3]["reason"] == "Detached"
     wait(lambda: jobs()[4]["reason"] == "Detached", "offline runner", 5)
+    assert "(Runner offline)" in cli("carol", "gqueue", "-j", "4")
     assert not pids("carol", "_runner")
     assert jobs()[4]["state"] == "Queued" and not (CAROL / "next").exists()
     assert not pids("carol", "--supervise")
@@ -354,6 +356,9 @@ assert all(child.wait() == 0 for child in children)
     time.sleep(2)
     delta = switches(supervisor) - before
     assert delta < 5, ("supervisor polling a sleeping child", delta)
+    assert "(Quota reached)" in cli("alice", "gqueue", "-j", "22")
+    placement = cli("alice", "gjob", "show", "21")
+    assert "Placement=Preserved an idle NVLink pair" in placement, placement
     cli("bob", "gctl", "quota", "remove", "--user", "alice")
     wait(lambda: jobs()[22]["state"] == "Finished", "quota change did not wake queue", 3)
     assert (ALICE / "live").read_text().strip() == "GPU-test-5"
@@ -396,7 +401,15 @@ assert all(child.wait() == 0 for child in children)
     cli("alice", "gbatch", "-g", "2", "-p", "90", "touch", "both")
     cli("bob", "gbatch", "-g", "1", "-p", "10", "--time", "00:30:00", "touch", "long")
     wait(lambda: jobs()[30]["reason"] == "Backfill:29", "protected two-GPU job")
-    assert "multi-GPU job 29" in cli("bob", "gjob", "show", "30")
+    decision = jobs()[30]["scheduling"]
+    assert decision["code"] == "backfill_blocked"
+    assert decision["detail"]["blocking_job_id"] == 29
+    assert 0 < decision["detail"]["available_gap_secs"] <= 1200
+    assert "scheduling" not in jobs()[29], "other users must not see private decisions"
+    detail = cli("bob", "gjob", "show", "30")
+    assert "Reason=May delay #29" in detail and "Backfill=30m requested" in detail, detail
+    assert "(May delay #29)" in cli("bob", "gqueue", "-j", "30")
+    assert "(1 GPU short)" in cli("alice", "gqueue", "-j", "29")
     cli("bob", "gbatch", "-g", "1", "-p", "10", "--time", "00:02:00", "touch", "short")
     expect(31, "Finished")
     assert (BOB / "short").exists() and not (BOB / "long").exists()

@@ -1,4 +1,5 @@
 use super::*;
+use crate::core::job::scheduling::{Decision, Scheduling};
 use std::collections::VecDeque;
 
 impl Scheduler {
@@ -208,6 +209,7 @@ impl Scheduler {
 
         if should_update {
             if let Some(rt) = self.get_job_runtime_mut(job_id) {
+                rt.scheduling = None;
                 rt.reason = desired_reason.map(Box::new);
             }
         }
@@ -576,6 +578,7 @@ impl Scheduler {
                 _ => {}
             }
 
+            rt.scheduling = None;
             rt.reason = reason.map(Box::new);
             rt.state = next;
             tracing::debug!("Job {} transitioned to {}", job_id, next);
@@ -627,7 +630,7 @@ impl Scheduler {
     }
 
     /// Return a reserved GPU job to the queue before its executor is invoked.
-    pub(crate) fn defer_gpu_dispatch(&mut self, job_id: u32) -> bool {
+    pub(crate) fn defer_gpu_dispatch(&mut self, job_id: u32, reason: Decision) -> bool {
         let Some(rt) = self.get_job_runtime_mut(job_id) else {
             return false;
         };
@@ -637,7 +640,8 @@ impl Scheduler {
 
         let group_id = rt.group_id;
         rt.state = JobState::Queued;
-        rt.reason = Some(Box::new(JobStateReason::WaitingForGpu));
+        let rank = rt.scheduling.as_ref().and_then(|s| s.rank);
+        rt.record_decision(Scheduling::evaluated(reason, SystemTime::now(), rank));
         rt.gpu_ids = None;
         rt.started_at = None;
         self.index_job_state_transition(job_id, group_id, JobState::Running, JobState::Queued);

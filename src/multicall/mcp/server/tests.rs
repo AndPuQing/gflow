@@ -813,3 +813,26 @@ fn submit_jobs_reject_duplicate_keys_between_parameters_and_param() {
         "submit_job cannot use the same key in both 'parameters' and 'param': lr"
     );
 }
+
+#[test]
+fn triage_and_list_preserve_the_same_structured_scheduling_evidence() {
+    use gflow::core::job::scheduling::{Decision, Scheduling};
+    let mut job = JobBuilder::new().gpus(1).build();
+    job.reason = Some(Box::new(JobStateReason::WaitingForGpu));
+    job.scheduling = Some(Box::new(Scheduling::evaluated(
+        Decision::FutureReservation {
+            reservation_id: 3,
+            start: 2_000_000_000,
+        },
+        SystemTime::now(),
+        None,
+    )));
+    let summary = serialize_list_job(job.clone(), ListJobsDetailInput::Summary);
+    let triage = build_triage_job_output(job, None, None).unwrap();
+    assert!(triage.retry_hints[0].contains("reservation times"));
+    let wire = serde_json::to_value(triage).unwrap();
+    assert_eq!(wire["scheduling"], summary["scheduling"]);
+    assert_eq!(wire["scheduling"]["code"], "future_reservation");
+    assert_eq!(wire["scheduling"]["detail"]["reservation_id"], 3);
+    assert_eq!(wire["reason"], "Resources");
+}

@@ -435,6 +435,9 @@ impl SchedulerRuntime {
     pub fn update_job_max_concurrent(&mut self, job_id: u32, max_concurrent: usize) -> Option<Job> {
         let (_spec, rt) = self.scheduler.get_job_parts_mut(job_id)?;
         rt.max_concurrent = Some(max_concurrent);
+        if rt.state == JobState::Queued {
+            rt.invalidate_decision();
+        }
         self.mark_dirty();
         self.scheduler.get_job(job_id)
     }
@@ -563,6 +566,9 @@ impl SchedulerRuntime {
             if let Some(notifications) = request.notifications {
                 spec.notifications = notifications;
                 updated_fields.push("notifications".to_string());
+            }
+            if rt.state == JobState::Queued && !updated_fields.is_empty() {
+                rt.invalidate_decision();
             }
         };
 

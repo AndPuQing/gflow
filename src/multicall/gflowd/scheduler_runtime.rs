@@ -251,7 +251,29 @@ impl SchedulerRuntime {
                 job.alive = Some(!detached);
             }
             if detached {
-                job.reason = Some(Box::new(gflow::core::job::JobStateReason::RunnerDetached));
+                use gflow::core::job::{
+                    scheduling::{Decision, Scheduling},
+                    JobStateReason,
+                };
+                // A live connection is required only once a queued job is
+                // eligible. Do not hide explicit holds, start times or dependencies.
+                if job.state == JobState::Hold
+                    || matches!(
+                        job.reason.as_deref(),
+                        Some(
+                            JobStateReason::WaitingForStartTime
+                                | JobStateReason::WaitingForDependency
+                        )
+                    )
+                {
+                    return;
+                }
+                job.reason = Some(Box::new(JobStateReason::RunnerDetached));
+                // Keep the original placement for a running lease. A redacted
+                // queue row has no shared spec and gets no private evidence.
+                if job.state == JobState::Queued && job.shared.is_some() {
+                    job.scheduling = Some(Box::new(Scheduling::status(Decision::RunnerOffline)));
+                }
             }
         }
         #[cfg(not(target_os = "linux"))]

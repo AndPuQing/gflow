@@ -3,14 +3,35 @@
 
 use super::*;
 use crate::config::{QuotaConfig, QuotaLimits};
+use crate::core::job::scheduling::{Decision, QuotaResource};
 use crate::core::quota::{QuotaScope, QuotaStatusEntry, QuotaUsage};
 
 impl QuotaLimits {
-    pub(super) fn permits(&self, used: QuotaUsage, gpus: u32) -> bool {
-        self.max_running_jobs.is_none_or(|max| used.jobs < max)
-            && self
-                .max_running_gpus
-                .is_none_or(|max| u64::from(used.gpus) + u64::from(gpus) <= u64::from(max))
+    pub(super) fn blocker(
+        &self,
+        scope: QuotaScope,
+        used: QuotaUsage,
+        gpus: u32,
+    ) -> Option<Decision> {
+        if let Some(limit) = self.max_running_jobs.filter(|&max| used.jobs >= max) {
+            return Some(Decision::QuotaReached {
+                scope,
+                resource: QuotaResource::Jobs,
+                used: used.jobs as u64,
+                requested: 1,
+                limit: limit as u64,
+            });
+        }
+        let limit = self.max_running_gpus?;
+        (u64::from(used.gpus) + u64::from(gpus) > u64::from(limit)).then_some(
+            Decision::QuotaReached {
+                scope,
+                resource: QuotaResource::Gpus,
+                used: used.gpus.into(),
+                requested: gpus.into(),
+                limit: limit.into(),
+            },
+        )
     }
 }
 

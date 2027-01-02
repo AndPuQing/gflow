@@ -215,7 +215,7 @@ impl Scheduler {
                 uuid: uuid.clone(),
                 index: slot.index,
                 available: slot.available,
-                reason: slot.reason.clone(),
+                reason: slot.reason.as_ref().map(ToString::to_string),
             })
             .collect();
         // Sort by index for stable output

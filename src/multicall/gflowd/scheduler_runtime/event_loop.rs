@@ -330,8 +330,7 @@ pub(super) async fn trigger_scheduling(
             }
             Err(reason) => {
                 let mut state_guard = state.write().await;
-                if state_guard.scheduler.defer_gpu_dispatch(job.id) {
-                    tracing::info!(job_id = job.id, %reason, "GPU admission deferred launch");
+                if state_guard.scheduler.defer_gpu_dispatch(job.id, reason) {
                     state_guard.retry_gpu_admission = true;
                     state_guard.refresh_gpu_slots();
                     state_guard.mark_dirty();
@@ -675,6 +674,10 @@ mod tests {
             let job = runtime.get_job(job_id).unwrap();
             assert_eq!(job.state, JobState::Queued);
             assert_eq!(job.reason.as_deref(), Some(&JobStateReason::WaitingForGpu));
+            assert_eq!(
+                job.scheduling.unwrap().decision,
+                gflow::core::job::scheduling::Decision::GpuThreshold
+            );
             assert!(job.gpu_ids.is_none());
             assert!(job.started_at.is_none());
             assert_eq!(runtime.available_memory_mb(), runtime.total_memory_mb());
@@ -715,7 +718,12 @@ mod tests {
         assert_eq!(started_rx.try_recv().unwrap(), cpu_job);
         assert!(started_rx.try_recv().is_err());
         let runtime = state.read().await;
-        assert_eq!(runtime.get_job(gpu_job).unwrap().state, JobState::Queued);
+        let pending = runtime.get_job(gpu_job).unwrap();
+        assert_eq!(pending.state, JobState::Queued);
+        assert_eq!(
+            pending.scheduling.unwrap().decision,
+            gflow::core::job::scheduling::Decision::GpuStateUnknown
+        );
         assert_eq!(runtime.gpu_available(0), Some(false));
         assert!(runtime.info().gpus[0]
             .reason
