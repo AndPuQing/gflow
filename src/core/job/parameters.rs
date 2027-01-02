@@ -4,11 +4,11 @@ use std::collections::HashMap;
 
 /// Type alias for dependency IDs - uses SmallVec to avoid heap allocation for small lists
 /// Most jobs have 0-2 dependencies, so inline storage of 2 elements keeps same size as Vec
-pub type DependencyIds = smallvec::SmallVec<[u32; 2]>;
+pub type DependencyIds = smallvec::SmallVec<u32, 2>;
 
 /// Type alias for GPU IDs - uses SmallVec to avoid heap allocation for typical GPU counts
 /// Most jobs use 1-4 GPUs, so inline storage of 4 elements eliminates heap allocation
-pub type GpuIds = smallvec::SmallVec<[u32; 4]>;
+pub type GpuIds = smallvec::SmallVec<u32, 4>;
 
 /// Job parameters stored as a small Vec of key-value pairs.
 ///

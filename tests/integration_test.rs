@@ -6,10 +6,9 @@
 #![allow(deprecated)]
 
 use gflow::core::executor::Executor;
-use gflow::core::job::{DependencyIds, Job, JobBuilder, JobState, JobStateReason};
+use gflow::core::job::{DependencyIds, GpuIds, Job, JobBuilder, JobState, JobStateReason};
 use gflow::core::scheduler::{Scheduler, SchedulerBuilder};
 use gflow::core::GPUSlot;
-use smallvec::smallvec;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -456,8 +455,14 @@ fn test_gpu_constraints() {
     assert_eq!(scheduler.get_job(3).unwrap().state, JobState::Queued);
 
     // Verify GPU allocation
-    assert_eq!(scheduler.get_job(1).unwrap().gpu_ids, Some(smallvec![0]));
-    assert_eq!(scheduler.get_job(2).unwrap().gpu_ids, Some(smallvec![1]));
+    assert_eq!(
+        scheduler.get_job(1).unwrap().gpu_ids,
+        Some(GpuIds::from([0]))
+    );
+    assert_eq!(
+        scheduler.get_job(2).unwrap().gpu_ids,
+        Some(GpuIds::from([1]))
+    );
 
     // Mark GPUs as unavailable (simulating what gflowd would do)
     scheduler
@@ -496,7 +501,7 @@ fn test_multi_gpu_job() {
     assert_eq!(scheduler.get_job(job_id).unwrap().state, JobState::Running);
     assert_eq!(
         scheduler.get_job(job_id).unwrap().gpu_ids,
-        Some(smallvec![0, 1])
+        Some(GpuIds::from([0, 1]))
     );
 
     // Verify execution
@@ -626,7 +631,7 @@ fn test_priority_with_resource_constraints() {
     // High priority job executed first
     let executions = executor.get_executions();
     assert_eq!(executions[0].id, high_id);
-    assert_eq!(executions[0].gpu_ids, Some(smallvec![0, 1]));
+    assert_eq!(executions[0].gpu_ids, Some(GpuIds::from([0, 1])));
 }
 
 #[test]
@@ -797,10 +802,10 @@ fn test_cascade_redo_dependency_chain() {
     // Verify the cascade redo preserved the dependency chain
     assert_eq!(
         scheduler.get_job(job5_id).unwrap().depends_on_ids,
-        DependencyIds::from_slice(&[job4_id])
+        DependencyIds::from([job4_id])
     );
     assert_eq!(
         scheduler.get_job(job6_id).unwrap().depends_on_ids,
-        DependencyIds::from_slice(&[job5_id])
+        DependencyIds::from([job5_id])
     );
 }

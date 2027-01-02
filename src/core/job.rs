@@ -47,6 +47,21 @@ mod tests {
     use uuid::Uuid;
 
     #[test]
+    fn job_id_lists_preserve_messagepack_sequences() {
+        // Existing queues store both lists as sequences, regardless of
+        // whether their elements fit in the inline buffers.
+        let ids = [0_u32, 7, 2, 4, 1];
+        for len in 0..=ids.len() {
+            let list = &ids[..len];
+            let bytes = rmp_serde::to_vec(&(list, list)).unwrap();
+            let (deps, gpus): (DependencyIds, GpuIds) = rmp_serde::from_slice(&bytes).unwrap();
+            assert_eq!(deps.as_slice(), list);
+            assert_eq!(gpus.as_slice(), list);
+            assert_eq!(rmp_serde::to_vec(&(deps, gpus)).unwrap(), bytes);
+        }
+    }
+
+    #[test]
     fn test_backward_compatibility_missing_auto_close_tmux() {
         // Simulate an old state.json that doesn't have auto_close_tmux field
         let old_json = r#"{

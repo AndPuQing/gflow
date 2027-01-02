@@ -282,7 +282,7 @@ fn sort_jobs(jobs: &mut [gflow::core::job::Job], sort_field: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gflow::core::job::{GpuSharingMode, Job, JobState};
+    use gflow::core::job::{DependencyIds, GpuIds, GpuSharingMode, Job, JobState};
     use std::path::PathBuf;
 
     fn create_test_job(id: u32, name: &str, depends_on: Option<u32>) -> Job {
@@ -295,7 +295,7 @@ mod tests {
             run_dir: PathBuf::from("/tmp"),
             priority: 10,
             depends_on,
-            depends_on_ids: smallvec::smallvec![],
+            depends_on_ids: DependencyIds::new(),
             dependency_mode: None,
             auto_cancel_on_dependency_failure: true,
             task_id: None,
@@ -304,7 +304,7 @@ mod tests {
             project: None,
             notifications: gflow::core::job::JobNotifications::default(),
             state: JobState::Finished,
-            gpu_ids: Some(smallvec::smallvec![0]),
+            gpu_ids: Some(GpuIds::from([0])),
             submitted_at: None,
             started_at: None,
             finished_at: None,
@@ -349,7 +349,7 @@ mod tests {
             run_dir: PathBuf::from("/tmp"),
             priority: 10,
             depends_on: None,
-            depends_on_ids: smallvec::smallvec![],
+            depends_on_ids: DependencyIds::new(),
             dependency_mode: None,
             auto_cancel_on_dependency_failure: true,
             task_id: None,
@@ -358,7 +358,7 @@ mod tests {
             project: None,
             notifications: gflow::core::job::JobNotifications::default(),
             state,
-            gpu_ids: Some(smallvec::smallvec![0]),
+            gpu_ids: Some(GpuIds::from([0])),
             submitted_at: None,
             started_at: None,
             finished_at: None,
@@ -392,7 +392,7 @@ mod tests {
             run_dir: PathBuf::from("/tmp"),
             priority: 10,
             depends_on: None,
-            depends_on_ids: smallvec::smallvec![],
+            depends_on_ids: DependencyIds::new(),
             dependency_mode: None,
             auto_cancel_on_dependency_failure: true,
             task_id: None,
@@ -401,7 +401,7 @@ mod tests {
             project: None,
             notifications: gflow::core::job::JobNotifications::default(),
             state: JobState::Finished,
-            gpu_ids: Some(smallvec::smallvec![0]),
+            gpu_ids: Some(GpuIds::from([0])),
             submitted_at: None,
             started_at: None,
             finished_at: None,

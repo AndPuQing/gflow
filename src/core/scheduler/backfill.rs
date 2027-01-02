@@ -31,7 +31,7 @@ struct GpuUse {
     total_mb: Option<u64>,
     exclusive: bool,
     memory_mb: u64,
-    occupants: smallvec::SmallVec<[(Release, u64); 1]>,
+    occupants: smallvec::SmallVec<(Release, u64), 1>,
 }
 
 /// Snapshot liveness once. A new allocation is also visible here before
