@@ -96,6 +96,16 @@ pub(super) async fn join(owner: &str) -> Result<()> {
         );
     } else {
         println!("Using {owner}'s queue ({:?}).", info.role);
+        if info.has_active_jobs || shared::runner::has_local_leases(info.queue) {
+            match shared::runner::wake(info.queue).await {
+                Ok(()) => println!(
+                    "Triggered local runner recovery for active jobs.                      Check 'gflowd status' or 'gqueue' to confirm."
+                ),
+                Err(error) => eprintln!(
+                    "Warning: joined {owner}'s queue, but could not start the local runner                      ({error:#}). Retry 'gflowd join {owner}' after fixing the problem."
+                ),
+            }
+        }
     }
     warn_logout();
     Ok(())
@@ -171,6 +181,35 @@ pub(super) async fn start(options: &DaemonStartOptions<'_>) -> Result<()> {
                 "Shared queue ready. Other users can run 'gflowd join {}'.",
                 shared::username(shared::uid())
             );
+            let has_local = shared::runner::has_local_leases(queue);
+            let has_active = if has_local {
+                true
+            } else {
+                client
+                    .list_jobs_with_query(
+                        None,
+                        Some(shared::username(shared::uid())),
+                        None,
+                        None,
+                        None,
+                        None,
+                    )
+                    .await
+                    .ok()
+                    .is_some_and(|jobs| jobs.iter().any(|j| !j.state.is_final()))
+            };
+            if has_active
+                && shared::runner::probe(queue).await == shared::runner::RunnerState::NotRunning
+            {
+                match shared::runner::wake(queue).await {
+                    Ok(()) => println!(
+                        "Triggered local runner recovery for your active jobs.                          Check 'gflowd status' or 'gqueue' to confirm."
+                    ),
+                    Err(error) => eprintln!(
+                        "Warning: shared queue is ready, but could not start your local runner                          ({error:#})."
+                    ),
+                }
+            }
             warn_logout();
             return Ok(());
         }

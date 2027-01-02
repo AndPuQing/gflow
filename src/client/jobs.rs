@@ -9,6 +9,22 @@ use anyhow::{anyhow, Context};
 use reqwest::StatusCode;
 
 impl Client {
+    #[cfg(target_os = "linux")]
+    async fn wake_shared_runner(&self, action: &str) {
+        if let Some(queue) = self.queue {
+            if let Err(error) = shared::runner::wake(queue).await {
+                let recovery_cmd = if queue.owner == shared::uid() {
+                    "gflowd up --share".to_string()
+                } else {
+                    format!("gflowd join {}", shared::username(queue.owner))
+                };
+                eprintln!(
+                    "Warning: {action} succeeded, but the local runner could not start                      ({error:#}). Run '{recovery_cmd}' to reconnect after fixing the problem."
+                );
+            }
+        }
+    }
+
     /// List jobs with optional query parameters.
     ///
     /// If no parameters are provided, returns jobs from memory (active jobs only).
@@ -145,11 +161,10 @@ impl Client {
         if let Some(queue) = self.queue {
             let batch = shared::runner::submission(jobs, self.tmux)?;
             let ids: Vec<JobSubmitResponse> = self.manage_queue("/jobs/batch", &batch).await?;
-            if let Err(error) = shared::runner::wake(queue).await {
-                // The queue already owns this submission. Return the assigned
-                // IDs so callers do not submit the same jobs again.
-                eprintln!("Warning: jobs accepted, but the local runner could not start ({error:#}). Run 'gbatch true' to reconnect after fixing the problem.");
-            }
+            // The queue already owns this submission. Return the assigned
+            // IDs so callers do not submit the same jobs again.
+            let _ = queue;
+            self.wake_shared_runner("job submission").await;
             return Ok(ids);
         }
         self.send_json(
@@ -186,7 +201,10 @@ impl Client {
             format!("{}/jobs/{}/cancel", self.base_url, job_id),
             "cancel job",
         )
-        .await
+        .await?;
+        #[cfg(target_os = "linux")]
+        self.wake_shared_runner("cancel").await;
+        Ok(())
     }
 
     pub async fn hold_job(&self, job_id: u32) -> anyhow::Result<()> {
@@ -204,7 +222,10 @@ impl Client {
             format!("{}/jobs/{}/release", self.base_url, job_id),
             "release job",
         )
-        .await
+        .await?;
+        #[cfg(target_os = "linux")]
+        self.wake_shared_runner("release").await;
+        Ok(())
     }
 
     /// Release a held job back to the queue, deferred until `at` (delayed
@@ -223,7 +244,10 @@ impl Client {
             format!("{}/jobs/{}/release?at={}", self.base_url, job_id, unix),
             "release job",
         )
-        .await
+        .await?;
+        #[cfg(target_os = "linux")]
+        self.wake_shared_runner("release").await;
+        Ok(())
     }
 
     pub async fn update_job(
@@ -233,14 +257,18 @@ impl Client {
     ) -> anyhow::Result<UpdateJobResponse> {
         tracing::debug!("Updating job {job_id}");
 
-        self.send_json(
-            self.client
-                .patch(format!("{}/jobs/{}", self.base_url, job_id))
-                .json(&request),
-            "update job",
-            "Failed to parse update job response",
-        )
-        .await
+        let response = self
+            .send_json(
+                self.client
+                    .patch(format!("{}/jobs/{}", self.base_url, job_id))
+                    .json(&request),
+                "update job",
+                "Failed to parse update job response",
+            )
+            .await?;
+        #[cfg(target_os = "linux")]
+        self.wake_shared_runner("job update").await;
+        Ok(response)
     }
 
     pub async fn get_job_log_path(&self, job_id: u32) -> anyhow::Result<Option<String>> {

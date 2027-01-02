@@ -38,10 +38,10 @@ pub async fn handle_status(config_path: &Option<std::path::PathBuf>) -> Result<(
             crate::multicall::shared::username(queue.owner),
             queue.owner
         );
-        match client.is_ready().await {
+        let is_owner = queue.owner == crate::multicall::shared::uid();
+        let daemon_ready = match client.is_ready().await {
             Ok(true) => {
                 println!("Status: Running");
-                let is_owner = queue.owner == crate::multicall::shared::uid();
                 if is_owner && super::systemd::active_managed().unwrap_or(false) {
                     println!(
                         "Hosting: systemd user service ({}), local GPU leases.",
@@ -57,9 +57,59 @@ pub async fn handle_status(config_path: &Option<std::path::PathBuf>) -> Result<(
                     println!("Hosting: user process, local GPU leases.");
                 }
                 print_daemon_summary(&client.get_daemon_status().await?);
+                true
             }
-            Ok(false) => println!("Status: Recovering (not ready to accept jobs)"),
+            Ok(false) => {
+                println!("Status: Recovering (not ready to accept jobs)");
+                false
+            }
             Err(error) => return Err(error),
+        };
+        let runner_state = crate::multicall::shared::runner::probe(queue).await;
+        match runner_state {
+            crate::multicall::shared::runner::RunnerState::Running(
+                crate::multicall::shared::runner::RunnerHosting::SystemdTransient,
+            ) => println!("Local runner: Running (systemd transient service)"),
+            crate::multicall::shared::runner::RunnerState::Running(
+                crate::multicall::shared::runner::RunnerHosting::Detached,
+            ) => println!("Local runner: Running (detached process)"),
+            crate::multicall::shared::runner::RunnerState::NotRunning => {
+                println!("Local runner: Not running");
+                let has_local = crate::multicall::shared::runner::has_local_leases(queue);
+                let has_active = if has_local {
+                    true
+                } else if daemon_ready {
+                    client
+                        .list_jobs_with_query(
+                            None,
+                            Some(crate::multicall::shared::username(
+                                crate::multicall::shared::uid(),
+                            )),
+                            None,
+                            None,
+                            None,
+                            None,
+                        )
+                        .await
+                        .ok()
+                        .is_some_and(|jobs| jobs.iter().any(|j| !j.state.is_final()))
+                } else {
+                    false
+                };
+                if has_active {
+                    let recovery_cmd = if is_owner {
+                        "gflowd up --share".to_string()
+                    } else {
+                        format!(
+                            "gflowd join {}",
+                            crate::multicall::shared::username(queue.owner)
+                        )
+                    };
+                    println!(
+                        "Hint: active jobs detected; run '{recovery_cmd}' to reconnect your local runner."
+                    );
+                }
+            }
         }
         return Ok(());
     }

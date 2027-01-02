@@ -106,16 +106,28 @@ mod linux {
             shared::write_json(&shared::queue_dir()?.join("members.json"), next)
         }
         async fn join(&self, peer: Peer) -> Result<Membership> {
-            let mut roles = self.roles.lock().await;
-            if !roles.contains_key(&peer.0) {
-                let mut next = roles.clone();
-                next.insert(peer.0, Role::Pending);
-                self.save(&next)?;
-                *roles = next;
-            }
+            let role = {
+                let mut roles = self.roles.lock().await;
+                if !roles.contains_key(&peer.0) {
+                    let mut next = roles.clone();
+                    next.insert(peer.0, Role::Pending);
+                    self.save(&next)?;
+                    *roles = next;
+                }
+                roles[&peer.0]
+            };
+            let has_active_jobs = if role == Role::Pending {
+                false
+            } else {
+                let rt = self.server.scheduler.read().await;
+                rt.job_specs().iter().zip(rt.job_runtimes()).any(|(s, r)| {
+                    !r.state.is_final() && s.shared.as_ref().is_some_and(|j| j.owner_uid == peer.0)
+                })
+            };
             Ok(Membership {
                 queue: self.queue,
-                role: roles[&peer.0],
+                role,
+                has_active_jobs,
             })
         }
         async fn change(&self, peer: Peer, change: Option<ChangeMember>) -> Result<Members> {

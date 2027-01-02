@@ -302,6 +302,65 @@ pub(super) async fn send_control(socket_name: &str, op: u8) -> Result<bool> {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RunnerHosting {
+    SystemdTransient,
+    Detached,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RunnerState {
+    Running(RunnerHosting),
+    NotRunning,
+}
+
+fn systemd_unit_active(queue: Queue) -> bool {
+    systemd_run_available()
+        && Command::new("systemctl")
+            .args(["--user", "is-active", "--quiet", &unit_name(queue)])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+}
+
+/// Read-only liveness check for the local runner. Never starts a runner or
+/// resets an idle runner's shutdown deadline.
+pub(crate) async fn probe(queue: Queue) -> RunnerState {
+    if matches!(
+        timeout(CONTROL_IO_TIMEOUT, send_control(&socket(queue), OP_PROBE)).await,
+        Ok(Ok(true))
+    ) {
+        let hosting = if systemd_unit_active(queue) {
+            RunnerHosting::SystemdTransient
+        } else {
+            RunnerHosting::Detached
+        };
+        RunnerState::Running(hosting)
+    } else {
+        RunnerState::NotRunning
+    }
+}
+
+fn dir_has_lease_markers(dir: &Path) -> bool {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return false;
+    };
+    entries.flatten().any(|entry| {
+        matches!(
+            entry.path().extension().and_then(OsStr::to_str),
+            Some("started" | "done")
+        )
+    })
+}
+
+/// Whether the queue's local lease directory contains active or unreported
+/// lease markers (`.started` or `.done`).
+pub(crate) fn has_local_leases(queue: Queue) -> bool {
+    directory(queue).is_ok_and(|dir| dir_has_lease_markers(&dir))
+}
+
 /// Only a wake-up travels over the local socket. The queue has already
 /// accepted the batch, so a failed handshake can always be retried.
 pub(crate) async fn wake(queue: Queue) -> Result<()> {
@@ -761,5 +820,18 @@ mod tests {
         // Wake must be ACKed and complete `wait_for_wake` with `true`.
         assert!(send_control(&name, OP_WAKE).await.unwrap());
         assert!(waiter.await.unwrap().unwrap());
+    }
+
+    #[test]
+    fn dir_has_lease_markers_detects_started_and_done_only() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(!dir_has_lease_markers(dir.path()));
+        fs::write(dir.path().join("1.log"), b"output").unwrap();
+        assert!(!dir_has_lease_markers(dir.path()));
+        fs::write(dir.path().join("1.started"), b"").unwrap();
+        assert!(dir_has_lease_markers(dir.path()));
+        fs::remove_file(dir.path().join("1.started")).unwrap();
+        fs::write(dir.path().join("1.done"), b"0").unwrap();
+        assert!(dir_has_lease_markers(dir.path()));
     }
 }

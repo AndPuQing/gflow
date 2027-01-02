@@ -35,6 +35,8 @@ pub(crate) enum Role {
 pub(crate) struct Membership {
     pub queue: Queue,
     pub role: Role,
+    #[serde(default)]
+    pub has_active_jobs: bool,
 }
 
 #[derive(Serialize, Deserialize)]
