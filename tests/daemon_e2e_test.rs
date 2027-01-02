@@ -12,12 +12,53 @@ use tempfile::TempDir;
 
 mod support;
 
-fn pick_unused_port() -> u16 {
-    TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
+/// Cross-process port lease backed by a kernel `flock`.
+///
+/// `gflowd` binds with `SO_REUSEPORT` to support hot reload, so two parallel
+/// E2E sandboxes that happen to probe the same ephemeral port would both bind
+/// successfully and split client traffic. Holding the lock for the lifetime of
+/// `TestSandbox` keeps the port exclusive until the test daemon exits.
+struct PortLease {
+    port: u16,
+    _lock: std::fs::File,
+}
+
+impl PortLease {
+    fn acquire() -> Self {
+        use std::os::unix::fs::DirBuilderExt;
+        use std::os::unix::io::AsRawFd;
+
+        let uid = unsafe { libc::geteuid() };
+        let lock_dir = PathBuf::from(format!("/tmp/gflow-e2e-ports-{uid}"));
+        let _ = std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&lock_dir);
+
+        let mut rejected_probes = Vec::new();
+        for _ in 0..64 {
+            let probe =
+                TcpListener::bind("127.0.0.1:0").expect("failed to bind ephemeral loopback port");
+            let port = probe.local_addr().unwrap().port();
+            let lock_path = lock_dir.join(format!("{port}.lock"));
+            let file = std::fs::OpenOptions::new()
+                .create(true)
+                .truncate(false)
+                .read(true)
+                .write(true)
+                .open(&lock_path)
+                .expect("failed to open port lease lock file");
+            let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+            if rc == 0 {
+                drop(probe);
+                return Self { port, _lock: file };
+            }
+            // Keep this probe bound until the loop finishes so the OS hands
+            // out a different ephemeral port on the next iteration.
+            rejected_probes.push(probe);
+        }
+        panic!("failed to acquire an exclusive test port after 64 attempts");
+    }
 }
 
 fn process_running(pid: u32) -> bool {
@@ -93,6 +134,8 @@ struct TestSandbox {
     runtime_dir: PathBuf,
     work_dir: PathBuf,
     port: u16,
+    /// Held until after `Drop::drop` stops the test daemon.
+    _port_leases: Vec<PortLease>,
     daemon_started: bool,
     /// Host the daemon as a direct child process instead of `gflowd up` tmux.
     direct_daemon: bool,
@@ -174,7 +217,10 @@ impl TestSandbox {
             .expect("failed to compile test NVML library")
             .success());
 
-        let port = pick_unused_port();
+        let mut port_leases = Vec::new();
+        let port_lease = PortLease::acquire();
+        let port = port_lease.port;
+        port_leases.push(port_lease);
         let daemon_config = format!(
             "[daemon]\nhost = \"127.0.0.1\"\nport = {port}\n\n[executor]\ntype = \"{}\"\n",
             opts.executor
@@ -182,7 +228,9 @@ impl TestSandbox {
         let custom_config_path = if opts.custom_config {
             // Default-location config carries a different port: a daemon that
             // ignores `-c` would bind this one instead of the requested one.
-            let default_port = pick_unused_port();
+            let default_lease = PortLease::acquire();
+            let default_port = default_lease.port;
+            port_leases.push(default_lease);
             let default_config = format!(
                 "[daemon]\nhost = \"127.0.0.1\"\nport = {default_port}\n\n[executor]\ntype = \"{}\"\n",
                 opts.executor
@@ -207,6 +255,7 @@ impl TestSandbox {
             runtime_dir,
             work_dir,
             port,
+            _port_leases: port_leases,
             daemon_started: false,
             direct_daemon: !opts.tmux_hosted,
             daemon_child: None,
