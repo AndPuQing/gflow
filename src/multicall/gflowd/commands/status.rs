@@ -31,11 +31,30 @@ fn print_daemon_summary(status: &DaemonStatus) {
 }
 
 pub async fn handle_status(config_path: &Option<std::path::PathBuf>) -> Result<()> {
+    let client = gflow::create_client_or_default(config_path)?;
+    #[cfg(target_os = "linux")]
+    if let Some(queue) = client.queue {
+        println!(
+            "Shared queue: {} (UID {})",
+            crate::multicall::shared::username(queue.owner),
+            queue.owner
+        );
+        match client.is_ready().await {
+            Ok(true) => {
+                println!("Status: Running");
+                println!("Hosting: user process, local GPU leases.");
+                print_daemon_summary(&client.get_daemon_status().await?);
+            }
+            Ok(false) => println!("Status: Recovering (not ready to accept jobs)"),
+            Err(error) => return Err(error),
+        }
+        return Ok(());
+    }
+
     // systemd user service takes priority.
     if super::systemd::unit_installed().unwrap_or(false)
         && super::systemd::is_active().unwrap_or(false)
     {
-        let client = gflow::create_client_or_default(config_path)?;
         match client.get_health().await {
             Ok(health) if health.is_success() => {
                 println!("Status: Running");
@@ -59,8 +78,6 @@ pub async fn handle_status(config_path: &Option<std::path::PathBuf>) -> Result<(
 
     // Direct (flock/pidfile) mode first.
     if let Some(pid) = super::lifecycle::direct_daemon_pid() {
-        let client = gflow::create_client_or_default(config_path)?;
-
         match client.get_health().await {
             Ok(health) if health.is_success() => {
                 println!("Status: Running");
@@ -89,8 +106,6 @@ pub async fn handle_status(config_path: &Option<std::path::PathBuf>) -> Result<(
         println!("The gflowd daemon is not running.");
         return Ok(());
     }
-
-    let client = gflow::create_client_or_default(config_path)?;
 
     match client.get_health().await {
         Ok(health) => {

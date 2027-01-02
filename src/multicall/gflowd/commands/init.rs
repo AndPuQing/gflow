@@ -53,7 +53,7 @@ pub async fn handle_init(config_path: &Option<PathBuf>, args: InitArgs) -> anyho
     }
     if let Some(strategy) = args.gpu_allocation_strategy.as_deref() {
         cfg.daemon.gpu_allocation_strategy = strategy.parse().with_context(|| {
-            format!("Invalid GPU allocation strategy '{strategy}'. Use 'sequential' or 'random'.")
+            format!("Invalid GPU allocation strategy '{strategy}'. Use 'topology', 'sequential' or 'random'.")
         })?;
     }
     if let Some(gpu_poll_interval_secs) = args.gpu_poll_interval_secs {
@@ -496,6 +496,9 @@ mod tests {
 
     #[test]
     fn render_config_is_loadable() {
+        if !crate::test_support::enter() {
+            return;
+        }
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("gflow.toml");
 

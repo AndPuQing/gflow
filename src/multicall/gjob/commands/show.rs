@@ -1,5 +1,8 @@
 use anyhow::Result;
-use gflow::core::job::{Job, JobStateReason};
+use gflow::core::job::scheduling::{
+    BackfillConstraint, BackfillRole, Decision as D, PlacementBasis, QuotaResource, Scheduling,
+};
+use gflow::core::job::{Job, JobState, JobStateReason};
 use gflow::utils::{parse_job_ids, substitute_parameters};
 use gflow::{print_field, print_optional_field};
 use std::borrow::Cow;
@@ -30,7 +33,16 @@ fn print_job_details(job: &Job) {
     println!("Job Details:");
     print_field!("ID", "{}", job.id);
     print_field!("State", "{} ({})", job.state, job.state.short_form());
-    print_optional_field!("Reason", job.reason, |reason| format_job_reason(reason));
+    if let Some(scheduling) = &job.scheduling {
+        if matches!(job.state, JobState::Queued | JobState::Hold) {
+            print_field!("Reason", "{}", scheduling.decision);
+        }
+        if let Some((field, value)) = scheduling_detail(scheduling) {
+            print_field!(field, "{}", value);
+        }
+    } else {
+        print_optional_field!("Reason", job.reason, |reason| format_job_reason(reason));
+    }
     print_field!("Priority", "{}", job.priority);
     if job.off_hours {
         print_field!("OffHours", "yes");
@@ -92,7 +104,31 @@ fn print_job_details(job: &Job) {
     // Working directory and run name
     println!("\nExecution:");
     print_field!("WorkingDir", "{}", job.run_dir.display());
-    print_optional_field!("TmuxSession", job.run_name);
+    if let Some(shared) = &job.shared {
+        print_field!("OwnerUID", "{}", shared.owner_uid);
+        print_field!("Log", "{}", shared.log_path.display());
+        if let Some(attempt) = &shared.attempt {
+            print_field!("Attempt", "{}", attempt.number);
+            if job.state == gflow::core::job::JobState::Running {
+                if job.alive == Some(false) {
+                    print_field!("Phase", "Detached (lease retained)");
+                } else {
+                    print_field!("Phase", "{:?}", attempt.phase);
+                }
+            }
+            if shared.tmux {
+                print_field!("TmuxSession", "main");
+                #[cfg(target_os = "linux")]
+                print_field!(
+                    "TmuxSocket",
+                    "{}",
+                    crate::multicall::shared::socket(shared.token, job.id)
+                );
+            }
+        }
+    } else {
+        print_optional_field!("TmuxSession", job.run_name);
+    }
     if !job.notifications.is_empty() {
         print_field!(
             "NotifyEmail",
@@ -180,6 +216,143 @@ fn print_job_details(job: &Job) {
     }
 }
 
+fn scheduling_detail(scheduling: &Scheduling) -> Option<(&'static str, String)> {
+    let local = |secs: u64, fmt: &str| {
+        let time = chrono::DateTime::from_timestamp(i64::try_from(secs).ok()?, 0)?;
+        Some(time.with_timezone(&chrono::Local).format(fmt).to_string())
+    };
+    let memory = |mb: u64| {
+        if mb.is_multiple_of(1024) {
+            format!("{} GiB", mb / 1024)
+        } else {
+            format!("{mb} MiB")
+        }
+    };
+    Some(match scheduling.decision {
+        D::ScheduledTime { start } => ("NotBefore", local(start, "%Y-%m-%d %H:%M:%S")?),
+        D::ExceedsCapacity { requested, enabled } => (
+            "Capacity",
+            format!("{requested} requested, {enabled} enabled"),
+        ),
+        D::InsufficientGpus {
+            requested,
+            available,
+        } => {
+            let mut text = format!("{requested} requested, {available} available");
+            if let Some(BackfillRole::Protected {
+                estimated_ready_at: Some(at),
+            }) = scheduling.backfill
+            {
+                if let Some(estimate) = local(at, "%m/%d %H:%M") {
+                    text.push_str(&format!(", estimated release {estimate}"));
+                }
+            }
+            ("Availability", text)
+        }
+        D::InsufficientRam {
+            requested_mb,
+            available_mb,
+        } => (
+            "RAM",
+            format!(
+                "{} requested, {} available",
+                memory(requested_mb),
+                memory(available_mb)
+            ),
+        ),
+        D::InsufficientVram {
+            requested_mb,
+            available_mb,
+        } => (
+            "VRAM",
+            format!(
+                "{} per GPU, {} on best remaining card",
+                memory(requested_mb),
+                memory(available_mb)
+            ),
+        ),
+        D::GroupLimit { running, limit } => ("Group", format!("{running}/{limit} running")),
+        D::QuotaReached {
+            scope,
+            resource,
+            used,
+            requested,
+            limit,
+        } => {
+            let unit = match resource {
+                QuotaResource::Jobs => "jobs",
+                QuotaResource::Gpus => "GPUs",
+            };
+            (
+                "Quota",
+                format!("{scope} {unit}, {used}/{limit} used, {requested} requested"),
+            )
+        }
+        D::Reserved {
+            reservation_id,
+            end,
+        } => (
+            "Reservation",
+            format!("#{reservation_id} ends {}", local(end, "%m/%d %H:%M")?),
+        ),
+        D::FutureReservation {
+            reservation_id,
+            start,
+        } => (
+            "Reservation",
+            format!("#{reservation_id} starts {}", local(start, "%m/%d %H:%M")?),
+        ),
+        D::BackfillBlocked {
+            requested_secs,
+            available_gap_secs,
+            constraint,
+            ..
+        } => {
+            let duration =
+                |s| gflow::utils::format_duration_compact(std::time::Duration::from_secs(s));
+            let text = match constraint {
+                BackfillConstraint::Group => "Group limit needed by protected job".into(),
+                BackfillConstraint::Quota => "Quota needed by protected job".into(),
+                BackfillConstraint::Ram => "RAM needed by protected job".into(),
+                BackfillConstraint::Reservation => {
+                    "Combined allocation would conflict with a reservation".into()
+                }
+                BackfillConstraint::GpuCapacity => match available_gap_secs {
+                    None => "GPU release time unknown".into(),
+                    Some(0) => "No remaining gap".into(),
+                    Some(secs) => {
+                        let request = requested_secs
+                            .map(|s| format!("{} requested", duration(s)))
+                            .unwrap_or_else(|| "No time limit".into());
+                        let at = local(scheduling.evaluated_at?, "%H:%M")?;
+                        format!("{request}, ~{} gap at {at}", duration(secs))
+                    }
+                },
+            };
+            ("Backfill", text)
+        }
+        D::Selected { basis, .. } => {
+            if let Some(BackfillRole::FitsGap { protected_job_id }) = scheduling.backfill {
+                return Some(("Backfill", format!("Fits before #{protected_job_id}")));
+            }
+            let why = match basis {
+                PlacementBasis::OnlyChoice => return None,
+                PlacementBasis::Sequential => "Lowest eligible indices",
+                PlacementBasis::Random => "Random selection",
+                PlacementBasis::Topology => "Topology ordering",
+                PlacementBasis::Connectivity => "Closer GPU links",
+                PlacementBasis::PackShared => "Reused shared GPUs",
+                PlacementBasis::PreserveLinks => "Preserved idle GPU links",
+                PlacementBasis::PreserveNvlink => "Preserved an idle NVLink pair",
+                PlacementBasis::Nvlink => "NVLink-connected GPUs",
+                PlacementBasis::UniformOrUnknown => "Index order (uniform or unknown topology)",
+            };
+            ("Placement", why.into())
+        }
+        _ => return None,
+    })
+}
+
 fn format_job_reason(reason: &JobStateReason) -> Cow<'_, str> {
     match reason {
         JobStateReason::JobHeldUser => "Held by user".into(),
@@ -193,6 +366,10 @@ fn format_job_reason(reason: &JobStateReason) -> Cow<'_, str> {
         JobStateReason::CancelledByUser => "Cancelled by user".into(),
         JobStateReason::DependencyFailed(job_id) => {
             format!("Dependency job {job_id} failed").into()
+        }
+        JobStateReason::RunnerDetached => "Local runner disconnected".into(),
+        JobStateReason::WaitingForBackfill(id) => {
+            format!("Waiting to avoid delaying multi-GPU job {id}").into()
         }
         JobStateReason::SystemError(message) => format!("System error ({message})").into(),
     }
@@ -218,4 +395,32 @@ fn format_time(time: SystemTime) -> String {
 
     let datetime: DateTime<Local> = time.into();
     datetime.format("%m/%d-%H:%M:%S").to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scheduling_detail_never_invents_a_gap_or_suggests_shortening_time() {
+        let gap = |available_gap_secs| {
+            let scheduling = Scheduling::evaluated(
+                D::BackfillBlocked {
+                    blocking_job_id: 42,
+                    requested_secs: Some(1200),
+                    available_gap_secs,
+                    constraint: BackfillConstraint::GpuCapacity,
+                },
+                SystemTime::now(),
+                None,
+            );
+            scheduling_detail(&scheduling).unwrap().1
+        };
+        assert_eq!(gap(None), "GPU release time unknown");
+        assert_eq!(gap(Some(0)), "No remaining gap");
+        let timed = gap(Some(720));
+        assert!(timed.starts_with("20m requested, ~12m gap at "));
+        assert!(!timed.contains('\n') && !timed.contains("--time"));
+        assert!(scheduling_detail(&Scheduling::status(D::RunnerOffline)).is_none());
+    }
 }

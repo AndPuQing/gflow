@@ -23,7 +23,7 @@ gflowd init
 host = "localhost"
 port = 59000
 # gpus = [0, 2]
-# gpu_allocation_strategy = "sequential" # 或 "random"
+# gpu_allocation_strategy = "topology" # 也可选 "sequential" 或 "random"
 # gpu_poll_interval_secs = 10
 ```
 
@@ -73,10 +73,12 @@ gpus = [0, 2]
 
 ```toml
 [daemon]
-gpu_allocation_strategy = "sequential" # 默认
+gpu_allocation_strategy = "topology" # 默认
+# gpu_allocation_strategy = "sequential"
 # gpu_allocation_strategy = "random"
 ```
 
+- `topology` 优先保证当前任务的通信质量，条件相同时尽量保留完整的空闲卡组。详见 [GPU 管理](./gpu-management)。
 - `sequential`：按索引顺序分配（优先低编号 GPU）。
 - `random`：每次调度随机化可用 GPU 的选择顺序。
 
@@ -135,7 +137,7 @@ gctl show-gpus
 1. CLI 参数（`gflowd up --gpu-allocation-strategy ...`）
 2. 环境变量（`GFLOW_DAEMON__GPU_ALLOCATION_STRATEGY=...`）
 3. 配置文件（`daemon.gpu_allocation_strategy = "..."`）
-4. 默认：`sequential`
+4. 默认使用 `topology`。
 
 GPU 轮询间隔优先级（从高到低）：
 1. CLI 参数（`gflowd up --gpu-poll-interval-secs ...`）
@@ -175,6 +177,21 @@ GFLOW_DAEMON__FAIR_SHARE__HALF_LIFE_SECS=86400
 ```
 
 单用户场景下，公平调度没有可观察的效果。
+
+#### 多卡任务回填调度（Backfill） {#backfill}
+
+个人队列和共享队列默认都开启回填调度。修改运行 `gflowd` 的账号下的配置文件后，重启守护进程生效。
+
+```toml
+[daemon.backfill]
+enabled = true
+untimed_grace_secs = 300
+```
+
+如果根据运行中任务的时限能算出凑齐 GPU 的时间，调度器会立即按预计空档[安排短任务回填](gpu-management.md#backfill)。
+如果凑齐 GPU 必须等待没有时限的任务结束，调度器会先允许其他任务使用空卡，宽限期过后再逐张留卡。
+宽限期从提交时间和 `--begin` 指定时间中较晚的那个算起，默认 300 秒。将 `untimed_grace_secs` 设为 `0` 可立即开始留卡。
+将 `enabled` 设为 `false` 可恢复按队列顺序启动当前资源能满足的任务。
 
 ## 时区
 

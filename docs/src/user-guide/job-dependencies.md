@@ -59,15 +59,15 @@ When auto-cancel is disabled, the dependent job will not start automatically eve
 
 ```bash
 # Tree view
-gqueue -t
+gqueue -a -t
 ```
 
 Example output:
 ```
 JOBID  NAME   ST  TIME      NODES  NODELIST(REASON)
 1      prep   CD  00:02:15  0      -
-├─2    train  R   00:10:03  1      0
-└─3    eval   PD  -         0      (WaitingForDependency)
+└─2    train  R   00:10:03  1      0
+  └─3  eval   PD  -         0      (After #2)
 ```
 
 ```bash

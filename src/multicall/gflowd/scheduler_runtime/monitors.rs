@@ -41,6 +41,10 @@ pub(super) async fn gpu_monitor_task(
 /// Zombie monitor task - probes job liveness through the configured executor
 /// (process executor: real process liveness; tmux: session existence) every 10s.
 pub(super) async fn zombie_monitor_task(state: SharedState, event_bus: Arc<EventBus>) {
+    #[cfg(target_os = "linux")]
+    if state.read().await.is_shared() {
+        return;
+    }
     let mut interval = tokio::time::interval(Duration::from_secs(10));
 
     loop {
@@ -54,6 +58,17 @@ pub(super) async fn zombie_monitor_task(state: SharedState, event_bus: Arc<Event
                 .job_runtimes()
                 .iter()
                 .filter(|rt| rt.state == JobState::Running)
+                .filter(|rt| {
+                    // A group may outlive its leader or the last escalation
+                    // signal. Probe it instead of the runner/session then.
+                    if let Some(Some(exited)) = state_guard.timing_out.get(&rt.id) {
+                        if exited() {
+                            state_guard.deadlines_changed.notify_one();
+                        }
+                        return false;
+                    }
+                    true
+                })
                 .map(|rt| {
                     let run_name = state_guard
                         .scheduler
@@ -171,6 +186,20 @@ async fn finalize_execution_result(
         let Some(job) = state_guard.get_job(result.job_id) else {
             return;
         };
+        if matches!(state_guard.timing_out.get(&result.job_id), Some(None)) {
+            // A failed stop followed by a failed probe is still unknown.
+            // Only a real exit result settles it, without a retry.
+            if result.exit_code.is_some() || result.signal.is_some() {
+                state_guard.timing_out.remove(&result.job_id);
+                if state_guard.timeout_job(result.job_id).await.is_some() {
+                    event_bus.publish(SchedulerEvent::JobTimedOut {
+                        job_id: result.job_id,
+                        run_name: job.run_name.map(|s| s.to_string()),
+                    });
+                }
+            }
+            return;
+        }
         let gpu_ids = job.gpu_ids.clone();
         let memory_mb = job.memory_limit_mb;
 
@@ -337,89 +366,90 @@ pub(super) async fn off_hours_monitor_task(
     }
 }
 
-/// Timeout monitor task - checks time limits every 10s
-pub(super) async fn timeout_monitor_task(state: SharedState, event_bus: Arc<EventBus>) {
-    let mut interval = tokio::time::interval(Duration::from_secs(10));
-
-    loop {
-        interval.tick().await;
-
-        // Check for timed-out jobs (read lock)
-        let timed_out_jobs = {
-            let state_guard = state.read().await;
-            let now = std::time::SystemTime::now();
-            state_guard
-                .job_runtimes()
-                .iter()
-                .filter(|rt| rt.state == JobState::Running)
-                .filter_map(|rt| {
-                    let (Some(time_limit), Some(started_at)) = (rt.time_limit, rt.started_at)
-                    else {
-                        return None;
-                    };
-
-                    let Ok(elapsed) = now.duration_since(started_at) else {
-                        return None;
-                    };
-
-                    if elapsed > time_limit {
-                        let run_name = state_guard
-                            .scheduler
-                            .get_job_spec(rt.id)
-                            .and_then(|spec| spec.run_name.as_ref().map(|s| s.to_string()));
-                        tracing::warn!(job_id = rt.id, "Job exceeded time limit");
-                        Some((rt.id, run_name))
-                    } else {
-                        None
-                    }
-                })
-                .collect::<Vec<_>>()
-        };
-
-        // Publish timeout events
-        for (job_id, run_name) in timed_out_jobs {
-            event_bus.publish(SchedulerEvent::JobTimedOut { job_id, run_name });
-        }
+/// A stop already in flight must not continually re-arm an expired deadline.
+fn job_deadline(state: &SchedulerRuntime, id: u32) -> Option<SystemTime> {
+    use gflow::core::job::AttemptPhase;
+    let (spec, rt) = state.scheduler.get_job_parts(id)?;
+    if rt.state != JobState::Running
+        || state
+            .timing_out
+            .get(&id)
+            .is_some_and(|check| check.as_ref().is_none_or(|exited| !exited()))
+        || spec
+            .shared
+            .as_ref()
+            .and_then(|s| s.attempt.as_ref())
+            .is_some_and(|a| matches!(a.phase, AttemptPhase::Canceling | AttemptPhase::TimingOut))
+    {
+        return None;
     }
+    rt.deadline()
 }
 
-/// Timeout handler task - reacts to timeout events and terminates jobs
-pub(super) async fn timeout_handler_task(
-    mut events: tokio::sync::broadcast::Receiver<EventEnvelope>,
-    state: SharedState,
-    event_bus: Arc<EventBus>,
-) {
+/// Recompute only on mutations and deadline expiry. Notify keeps a permit if
+/// a job starts between the read lock being released and the wait beginning.
+pub(super) async fn timeout_monitor_task(state: SharedState, event_bus: Arc<EventBus>) {
+    let changed = state.read().await.deadlines_changed.clone();
     loop {
-        match events.recv().await {
-            Ok(event) => {
-                let handling_span = event.handling_span("timeout_handler");
-                let _entered = handling_span.enter();
-                let SchedulerEvent::JobTimedOut { job_id, run_name } = event.event else {
+        let next = {
+            let rt = state.read().await;
+            rt.job_ids_by_state(JobState::Running)
+                .unwrap_or_default()
+                .iter()
+                .filter_map(|&id| Some((job_deadline(&rt, id)?, id)))
+                .min()
+        };
+        let Some((deadline, job_id)) = next else {
+            changed.notified().await;
+            continue;
+        };
+        if let Ok(remaining) = deadline.duration_since(SystemTime::now()) {
+            tokio::select! {
+                _ = changed.notified() => {}
+                _ = tokio::time::sleep(remaining) => {}
+            }
+            continue;
+        }
+
+        let mut rt = state.write().await;
+        if job_deadline(&rt, job_id) != Some(deadline) {
+            continue;
+        }
+        let run_name = rt
+            .scheduler
+            .get_job_spec(job_id)
+            .and_then(|spec| spec.run_name.as_ref().map(ToString::to_string));
+        #[cfg(target_os = "linux")]
+        if rt.is_shared() {
+            if rt.request_stop(job_id, gflow::core::job::AttemptPhase::TimingOut) {
+                event_bus.publish(SchedulerEvent::JobTimedOut { job_id, run_name });
+            }
+            continue;
+        }
+
+        // Keep the running allocation and its expired deadline until the
+        // executor confirms exit. Other deadlines remain independently armed.
+        if rt.timing_out.remove(&job_id).is_none() {
+            match rt
+                .executor
+                .terminate_tracked(job_id, run_name.as_deref(), Some(changed.clone()))
+            {
+                Ok(Some(exited)) => {
+                    rt.timing_out.insert(job_id, Some(exited));
                     continue;
-                };
-                // Terminate the job's execution (no lock held): process executor
-                // SIGTERMs the process group, tmux sends Ctrl-C.
-                let executor = { state.read().await.executor() };
-                if let Err(e) = executor.terminate(job_id, run_name.as_deref()) {
-                    tracing::error!(job_id, error = %e, "Failed to terminate timed-out job");
                 }
-
-                // Update job state (write lock)
-                let result = {
-                    let mut state_guard = state.write().await;
-                    state_guard.timeout_job(job_id).await
-                };
-
-                if let Some(Some(new_job_id)) = result {
-                    event_bus.publish(SchedulerEvent::JobSubmitted { job_id: new_job_id });
+                Ok(None) => {}
+                Err(error) => {
+                    tracing::error!(job_id, %error, "Could not confirm timeout, retaining allocation");
+                    rt.timing_out.insert(job_id, None);
+                    continue;
                 }
             }
-            Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
-                tracing::warn!(skipped, "Timeout handler lagged");
-            }
-            Err(tokio::sync::broadcast::error::RecvError::Closed) => {
-                tracing::info!("Event bus closed, timeout handler exiting");
-                break;
+        }
+        if let Some(retry) = rt.timeout_job(job_id).await {
+            event_bus.publish(SchedulerEvent::JobTimedOut { job_id, run_name });
+            if let Some(job_id) = retry {
+                event_bus.publish(SchedulerEvent::JobSubmitted { job_id });
             }
         }
     }
@@ -428,6 +458,10 @@ pub(super) async fn timeout_handler_task(
 /// Metrics updater task - updates metrics every 5s
 #[cfg(feature = "metrics")]
 pub(super) async fn metrics_updater_task(state: SharedState) {
+    // Shared queues expose no HTTP metrics endpoint.
+    if state.read().await.is_shared() {
+        return;
+    }
     let mut interval = tokio::time::interval(Duration::from_secs(5));
 
     loop {
@@ -501,7 +535,7 @@ pub(super) async fn reservation_monitor_task(
                         state_guard.scheduler.update_reservation_statuses();
                         state_guard.mark_dirty();
                         drop(state_guard);
-                        event_bus.publish(SchedulerEvent::PeriodicHealthCheck);
+                        event_bus.publish(SchedulerEvent::ScheduleRequested);
                     }
                     result = events.recv() => {
                         match result {
@@ -562,6 +596,61 @@ mod tests {
     use super::*;
     use gflow::core::reservation::{GpuReservation, GpuSpec, ReservationStatus};
     use std::time::{Duration, SystemTime};
+
+    #[tokio::test]
+    async fn backfill_failed_stop_needs_a_real_exit_report_and_never_retries() {
+        struct FailedStop(Arc<tokio::sync::Notify>);
+        impl Executor for FailedStop {
+            fn execute(&self, _: &Job) -> Result<()> {
+                Ok(())
+            }
+            fn terminate(&self, _: u32, _: Option<&str>) -> Result<()> {
+                self.0.notify_one();
+                bail!("unknown process group")
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let attempted = Arc::new(tokio::sync::Notify::new());
+        let mut rt = SchedulerRuntime::with_state_path(
+            Box::new(FailedStop(attempted.clone())),
+            dir.path().into(),
+            None,
+            Default::default(),
+            Default::default(),
+            Default::default(),
+        )
+        .unwrap();
+        let (id, _) = rt.scheduler.submit_job(
+            Job::builder()
+                .time_limit(Duration::from_secs(1))
+                .max_retries(1)
+                .build(),
+        );
+        assert_eq!(rt.scheduler.prepare_jobs_for_execution().len(), 1);
+        rt.scheduler.get_job_runtime_mut(id).unwrap().started_at =
+            Some(SystemTime::now() - Duration::from_secs(6));
+        let state = Arc::new(RwLock::new(rt));
+        let events = Arc::new(EventBus::new(8));
+        let monitor = tokio::spawn(timeout_monitor_task(state.clone(), events.clone()));
+        attempted.notified().await;
+        let mut result = ExecutionResult {
+            job_id: id,
+            exit_code: None,
+            signal: None,
+        };
+        finalize_execution_result(&state, &events, result).await;
+        {
+            let rt = state.read().await;
+            assert_eq!(rt.get_job(id).unwrap().state, JobState::Running);
+            assert!(job_deadline(&rt, id).is_none());
+        }
+        result.exit_code = Some(1);
+        finalize_execution_result(&state, &events, result).await;
+        monitor.abort();
+        let rt = state.read().await;
+        assert_eq!(rt.get_job(id).unwrap().state, JobState::Timeout);
+        assert!(rt.timing_out.is_empty() && rt.get_job(id + 1).is_none());
+    }
 
     #[test]
     fn zombie_check_allows_legacy_jobs_without_start_time() {

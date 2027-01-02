@@ -7,6 +7,8 @@ pub mod down;
 pub mod init;
 pub mod lifecycle;
 pub mod reload;
+#[cfg(target_os = "linux")]
+mod share;
 pub mod status;
 pub mod systemd;
 pub mod up;
@@ -90,7 +92,7 @@ pub fn daemon_start_args(options: &DaemonStartOptions<'_>) -> Result<Vec<String>
             .parse::<gflow::core::gpu_allocation::GpuAllocationStrategy>()
             .map_err(|_| {
                 anyhow!(
-                    "Invalid GPU allocation strategy '{}'. Use 'sequential' or 'random'.",
+                    "Invalid GPU allocation strategy '{}'. Use 'topology', 'sequential' or 'random'.",
                     strategy
                 )
             })?;
@@ -171,11 +173,40 @@ pub async fn handle_commands(
             )
             .await?;
         }
-        Commands::Start(daemon_overrides) => {
+        #[cfg(target_os = "linux")]
+        Commands::Join { owner } => share::join(&owner).await?,
+        #[cfg(target_os = "linux")]
+        Commands::Leave => share::leave()?,
+        Commands::Start {
+            share,
+            overrides: daemon_overrides,
+        } => {
+            #[cfg(target_os = "linux")]
+            if share || share::selected_owner()? {
+                return share::start(&DaemonStartOptions::from_overrides(
+                    config_path,
+                    &daemon_overrides,
+                    verbosity,
+                ))
+                .await;
+            }
+            #[cfg(not(target_os = "linux"))]
+            let _ = share;
             up::handle_up(config_path, daemon_overrides, verbosity).await?;
         }
         Commands::Stop => {
+            #[cfg(target_os = "linux")]
+            if share::selected_owner()? {
+                return share::stop().await;
+            }
             down::handle_down().await?;
+        }
+        #[cfg(target_os = "linux")]
+        Commands::Restart(overrides) | Commands::Reload(overrides) if share::selected_owner()? => {
+            let options = DaemonStartOptions::from_overrides(config_path, &overrides, verbosity);
+            validate_daemon_startup_config(config_path, &options)?;
+            share::stop().await?;
+            share::start(&options).await?;
         }
         Commands::Restart(daemon_overrides) => {
             let options =
@@ -191,6 +222,11 @@ pub async fn handle_commands(
             status::handle_status(config_path).await?;
         }
         Commands::Service { action } => {
+            #[cfg(target_os = "linux")]
+            anyhow::ensure!(
+                crate::multicall::shared::Queue::selected()?.is_none(),
+                "The systemd user service is for personal mode. Run 'gflowd leave' first."
+            );
             systemd::handle_service(config_path, verbosity, action).await?;
         }
         Commands::Completion { shell } => {
@@ -286,6 +322,9 @@ mod tests {
 
     #[test]
     fn validate_daemon_startup_config_rejects_zero_poll_interval_from_config() {
+        if !crate::test_support::enter() {
+            return;
+        }
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("gflow.toml");
         std::fs::write(
@@ -315,6 +354,9 @@ gpu_poll_interval_secs = 0
 
     #[test]
     fn daemon_preflight_validates_gpu_admission_thresholds() {
+        if !crate::test_support::enter() {
+            return;
+        }
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("gflow.toml");
         let options = DaemonStartOptions {

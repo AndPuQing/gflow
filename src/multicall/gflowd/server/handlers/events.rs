@@ -103,7 +103,7 @@ fn event_payload(event: &SchedulerEvent) -> Option<(&'static str, serde_json::Va
             "signal": signal,
         }),
         ZombieJobDetected { job_id } => serde_json::json!({ "job_id": job_id }),
-        PeriodicHealthCheck => return None,
+        ScheduleRequested => return None,
         ReservationCreated { reservation_id } => {
             serde_json::json!({ "reservation_id": reservation_id })
         }
@@ -124,8 +124,8 @@ mod tests {
     use gflow::core::job::JobState;
 
     #[test]
-    fn periodic_health_check_is_filtered_out() {
-        assert!(event_payload(&SchedulerEvent::PeriodicHealthCheck).is_none());
+    fn schedule_requested_is_filtered_out() {
+        assert!(event_payload(&SchedulerEvent::ScheduleRequested).is_none());
     }
 
     #[test]

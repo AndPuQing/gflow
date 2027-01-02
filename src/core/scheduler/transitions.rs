@@ -1,4 +1,5 @@
 use super::*;
+use crate::core::job::scheduling::{Decision, Scheduling};
 use std::collections::VecDeque;
 
 impl Scheduler {
@@ -208,6 +209,7 @@ impl Scheduler {
 
         if should_update {
             if let Some(rt) = self.get_job_runtime_mut(job_id) {
+                rt.scheduling = None;
                 rt.reason = desired_reason.map(Box::new);
             }
         }
@@ -568,12 +570,15 @@ impl Scheduler {
 
             match next {
                 JobState::Running => rt.started_at = Some(std::time::SystemTime::now()),
-                JobState::Finished | JobState::Failed | JobState::Cancelled | JobState::Timeout => {
-                    rt.finished_at = Some(std::time::SystemTime::now())
-                }
+                JobState::Finished
+                | JobState::Failed
+                | JobState::Cancelled
+                | JobState::Timeout
+                | JobState::Unknown => rt.finished_at = Some(std::time::SystemTime::now()),
                 _ => {}
             }
 
+            rt.scheduling = None;
             rt.reason = reason.map(Box::new);
             rt.state = next;
             tracing::debug!("Job {} transitioned to {}", job_id, next);
@@ -585,7 +590,11 @@ impl Scheduler {
 
             match next {
                 JobState::Queued => self.refresh_job_readiness(job_id),
-                JobState::Finished | JobState::Failed | JobState::Cancelled | JobState::Timeout => {
+                JobState::Finished
+                | JobState::Failed
+                | JobState::Cancelled
+                | JobState::Timeout
+                | JobState::Unknown => {
                     self.credit_fair_share_usage(job_id);
                     if propagate_terminal_state {
                         self.propagate_terminal_state_to_dependents(job_id, next);
@@ -621,7 +630,7 @@ impl Scheduler {
     }
 
     /// Return a reserved GPU job to the queue before its executor is invoked.
-    pub(crate) fn defer_gpu_dispatch(&mut self, job_id: u32) -> bool {
+    pub(crate) fn defer_gpu_dispatch(&mut self, job_id: u32, reason: Decision) -> bool {
         let Some(rt) = self.get_job_runtime_mut(job_id) else {
             return false;
         };
@@ -631,7 +640,8 @@ impl Scheduler {
 
         let group_id = rt.group_id;
         rt.state = JobState::Queued;
-        rt.reason = Some(Box::new(JobStateReason::WaitingForGpu));
+        let rank = rt.scheduling.as_ref().and_then(|s| s.rank);
+        rt.record_decision(Scheduling::evaluated(reason, SystemTime::now(), rank));
         rt.gpu_ids = None;
         rt.started_at = None;
         self.index_job_state_transition(job_id, group_id, JobState::Running, JobState::Queued);
@@ -712,6 +722,11 @@ impl Scheduler {
             });
         entry.usage = entry.decayed_to(now, half_life) + gpu_seconds;
         entry.last_update = now;
+    }
+
+    pub(crate) fn mark_unknown(&mut self, job_id: u32) -> bool {
+        self.transition_job_state(job_id, JobState::Unknown, None)
+            .is_some()
     }
 
     pub fn finish_job(&mut self, job_id: u32) -> Option<(bool, Option<String>)> {

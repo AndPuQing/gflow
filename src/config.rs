@@ -55,9 +55,35 @@ pub struct DaemonConfig {
     #[serde(default)]
     #[serde(skip_serializing_if = "FairShareConfig::is_default")]
     pub fair_share: FairShareConfig,
+    /// Protect the first eligible multi-GPU job waiting for devices.
+    #[serde(default, skip_serializing_if = "BackfillConfig::is_default")]
+    pub backfill: BackfillConfig,
     /// Daily window in which off-hours jobs may start.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub off_hours: Option<OffHoursConfig>,
+}
+
+#[derive(Deserialize, Serialize, Debug, Clone, Copy, PartialEq, Eq)]
+#[serde(default)]
+pub struct BackfillConfig {
+    pub enabled: bool,
+    /// How long to allow bypasses when a blocking job has no time limit.
+    pub untimed_grace_secs: u64,
+}
+
+impl Default for BackfillConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            untimed_grace_secs: 300,
+        }
+    }
+}
+
+impl BackfillConfig {
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
 }
 
 #[derive(Deserialize, Serialize, Debug, Clone, Copy)]
@@ -444,6 +470,7 @@ impl Default for DaemonConfig {
             gpu_poll_interval_secs: default_gpu_poll_interval_secs(),
             gpu_admission: None,
             fair_share: FairShareConfig::default(),
+            backfill: BackfillConfig::default(),
             off_hours: None,
         }
     }
@@ -608,6 +635,33 @@ mod tests {
             .unwrap();
 
         assert_eq!(config.daemon.gpu_poll_interval_secs, 3);
+    }
+
+    #[test]
+    fn backfill_defaults_and_partial_overrides() {
+        let load = |toml| {
+            config::Config::builder()
+                .add_source(config::File::from_str(toml, config::FileFormat::Toml))
+                .build()
+                .unwrap()
+                .try_deserialize::<Config>()
+        };
+        let defaults = load("").unwrap().daemon.backfill;
+        assert!(defaults.enabled);
+        assert_eq!(defaults.untimed_grace_secs, 300);
+        let disabled = load("[daemon.backfill]\nenabled = false")
+            .unwrap()
+            .daemon
+            .backfill;
+        assert!(!disabled.enabled);
+        assert_eq!(disabled.untimed_grace_secs, 300);
+        let immediate = load("[daemon.backfill]\nuntimed_grace_secs = 0")
+            .unwrap()
+            .daemon
+            .backfill;
+        assert!(immediate.enabled);
+        assert_eq!(immediate.untimed_grace_secs, 0);
+        assert!(load("[daemon.backfill]\nuntimed_grace_secs = -1").is_err());
     }
 
     #[test]

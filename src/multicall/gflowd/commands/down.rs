@@ -12,6 +12,20 @@ pub async fn handle_down() -> Result<()> {
         return Ok(());
     }
 
+    if super::lifecycle::direct_daemon_pid().is_some() {
+        return stop_direct().await;
+    }
+
+    let session = gflow::tmux::exact_session_target(super::TMUX_SESSION_NAME);
+    if let Err(e) = Tmux::with_command(KillSession::new().target_session(session)).output() {
+        eprintln!("Failed to stop gflowd: {e}");
+    } else {
+        println!("gflowd stopped.");
+    }
+    Ok(())
+}
+
+pub(super) async fn stop_direct() -> Result<()> {
     // Direct (flock/pidfile) mode first.
     if let Some(pid) = super::lifecycle::direct_daemon_pid() {
         // Re-verify identity immediately before signalling so a PID that was
@@ -29,13 +43,13 @@ pub async fn handle_down() -> Result<()> {
         // saves state), then escalate to SIGKILL if needed.
         let mut exited = false;
         for _ in 0..50 {
-            if !super::lifecycle::process_alive(pid) {
+            if !super::lifecycle::process_alive(pid) || !super::lifecycle::daemon_lock_held() {
                 exited = true;
                 break;
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
-        if !exited {
+        if !exited && super::lifecycle::verify_before_signal(pid) {
             eprintln!(
                 "gflowd (PID {}) did not exit within 5s, sending SIGKILL",
                 pid
@@ -49,11 +63,5 @@ pub async fn handle_down() -> Result<()> {
         return Ok(());
     }
 
-    let session = gflow::tmux::exact_session_target(super::TMUX_SESSION_NAME);
-    if let Err(e) = Tmux::with_command(KillSession::new().target_session(session)).output() {
-        eprintln!("Failed to stop gflowd: {e}");
-    } else {
-        println!("gflowd stopped.");
-    }
     Ok(())
 }

@@ -1,5 +1,10 @@
 use crate::core::job::{Job, JobState};
 use anyhow::Result;
+use std::sync::Arc;
+use tokio::sync::Notify;
+
+/// Non-blocking confirmation that an asynchronous stop has completed.
+pub type ExitCheck = Box<dyn Fn() -> bool + Send + Sync>;
 
 /// The result reported by an execution runner after the payload exits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -50,6 +55,18 @@ pub trait Executor: Send + Sync {
     /// Executors that cannot actively terminate should leave this as a no-op.
     fn terminate(&self, _job_id: u32, _run_name: Option<&str>) -> Result<()> {
         Ok(())
+    }
+
+    /// Executors with a shutdown grace period return an exit check and wake
+    /// the deadline monitor when the shutdown worker finishes.
+    fn terminate_tracked(
+        &self,
+        job_id: u32,
+        run_name: Option<&str>,
+        _wake: Option<Arc<Notify>>,
+    ) -> Result<Option<ExitCheck>> {
+        self.terminate(job_id, run_name)?;
+        Ok(None)
     }
 
     /// Return the durable state of the job's external execution entity.

@@ -6,23 +6,25 @@
 Python 包名是 `runqd`。安装后会提供 `gflowd`、`gbatch`、`gqueue`、`gjob`、`ginfo`、`gcancel` 和 `gctl` 等命令。
 :::
 
+多人共用 Linux 工作站时，每个账号分别安装 `runqd`。由大家信任的成员运行 `gflowd up --share`，其他成员按[共享队列指南](../user-guide/multi-user)加入。
+
 ## 前置要求
 
 - **操作系统**：Linux
-- **tmux**：可选（仅 `gflowd up`/attach 流程和旧版 tmux 执行器需要；默认的作业执行直接使用子进程，不依赖 tmux）
+- 默认执行器和 `gjob attach` 需要 **tmux**。使用 `process` 执行器时可省略。
 - **NVIDIA GPU / 驱动**：仅在需要 GPU 调度时必需
 
 ### 安装前置要求
 
 ::: code-group
 ```bash [Ubuntu/Debian]
-# tmux 可选；仅当需要 tmux 托管 daemon / attach 支持时安装
+# 默认执行器需要 tmux
 sudo apt-get update
 sudo apt-get install tmux
 ```
 
 ```bash [Fedora/RHEL]
-# tmux 可选；仅当需要 tmux 托管 daemon / attach 支持时安装
+# 默认执行器需要 tmux
 sudo dnf install tmux
 ```
 :::

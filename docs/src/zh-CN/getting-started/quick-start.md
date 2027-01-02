@@ -2,6 +2,8 @@
 
 用下面几条命令跑通 gflow 的最小流程。
 
+如果已有你信任的[共享队列](../user-guide/multi-user)，请运行 `gflowd join <所有者账号>`。获批后直接使用 `gqueue` 和 `gbatch`，跳过以下个人调度器的初始化和启动步骤。
+
 ::: tip 开始前
 先确认 `tmux` 已安装。没有的话，先看[安装](./installation)。
 :::

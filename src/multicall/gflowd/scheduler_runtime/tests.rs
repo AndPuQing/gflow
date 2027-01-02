@@ -78,9 +78,10 @@ async fn recovers_finished_running_job_from_executor_result() {
 
 #[test]
 fn list_ignored_gpu_processes_is_sorted() {
+    let dir = tempfile::tempdir().unwrap();
     let mut runtime = SchedulerRuntime::with_state_path(
         Box::new(NoopExecutor),
-        tempfile::tempdir().unwrap().path().to_path_buf(),
+        dir.path().to_path_buf(),
         None,
         gflow::core::gpu_allocation::GpuAllocationStrategy::Sequential,
         gflow::config::ProjectsConfig::default(),
@@ -179,7 +180,9 @@ async fn batch_project_validation_is_all_or_nothing() {
         .project(Some("unknown".to_string()))
         .build();
 
-    let result = runtime.submit_jobs(vec![valid_job, invalid_job]).await;
+    let result = runtime
+        .submit_jobs(vec![valid_job, invalid_job], None)
+        .await;
     assert!(result.is_err());
     assert!(result.unwrap_err().to_string().contains("Unknown project"));
     assert_eq!(runtime.next_job_id(), 1);
@@ -294,7 +297,8 @@ async fn batch_submit_assigns_unique_default_run_names() {
         .submitted_by("alice")
         .build();
 
-    let (results, submitted_jobs, next_id) = runtime.submit_jobs(vec![job1, job2]).await.unwrap();
+    let (results, submitted_jobs, next_id) =
+        runtime.submit_jobs(vec![job1, job2], None).await.unwrap();
 
     assert_eq!(next_id, 3);
     assert_eq!(results.len(), 2);
@@ -331,7 +335,8 @@ async fn batch_submit_assigns_unique_custom_run_names() {
         .run_name(Some("demo".to_string()))
         .build();
 
-    let (results, submitted_jobs, next_id) = runtime.submit_jobs(vec![job1, job2]).await.unwrap();
+    let (results, submitted_jobs, next_id) =
+        runtime.submit_jobs(vec![job1, job2], None).await.unwrap();
 
     assert_eq!(next_id, 3);
     assert_eq!(results.len(), 2);

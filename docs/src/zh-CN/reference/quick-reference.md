@@ -33,12 +33,12 @@ gqueue -f JOBID,COMMAND:60           # 限制字段宽度（:0 不截断）
 gqueue -t
 ```
 
-`gqueue -t` 示例输出：
+`gqueue -a -t` 示例输出：
 ```
 JOBID  NAME   ST  TIME      NODES  NODELIST(REASON)
 1      prep   CD  00:02:15  0      -
-├─2    train  R   00:10:03  1      0
-└─3    eval   PD  -         0      (WaitingForDependency)
+└─2    train  R   00:10:03  1      0
+  └─3  eval   PD  -         0      (After #2)
 ```
 
 ## 提交任务（`gbatch`）

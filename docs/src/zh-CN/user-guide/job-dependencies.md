@@ -59,15 +59,15 @@ gbatch --depends-on <job_id> --no-auto-cancel python next.py
 
 ```bash
 # 树视图
-gqueue -t
+gqueue -a -t
 ```
 
 示例输出：
 ```
 JOBID  NAME   ST  TIME      NODES  NODELIST(REASON)
 1      prep   CD  00:02:15  0      -
-├─2    train  R   00:10:03  1      0
-└─3    eval   PD  -         0      (WaitingForDependency)
+└─2    train  R   00:10:03  1      0
+  └─3  eval   PD  -         0      (After #2)
 ```
 
 ```bash

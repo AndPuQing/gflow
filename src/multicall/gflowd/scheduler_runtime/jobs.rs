@@ -100,6 +100,10 @@ impl SchedulerRuntime {
     }
 
     fn validate_job_requirements(&self, job: &Job) -> Result<()> {
+        anyhow::ensure!(
+            self.is_shared() == job.shared.is_some(),
+            "Job does not match server mode"
+        );
         if job.gpu_sharing_mode == GpuSharingMode::Shared && job.gpu_memory_limit_mb.is_none() {
             anyhow::bail!(
                 "Shared jobs must include a GPU memory limit (--gpu-memory / --max-gpu-mem)."
@@ -147,7 +151,11 @@ impl SchedulerRuntime {
             .filter(|(_, rt)| JobState::ACTIVE.contains(&rt.state))
             .filter_map(|(spec, _)| spec.run_name.as_ref().map(|name| name.to_string()))
             .collect();
-        reserved_names.extend(gflow::tmux::get_all_session_names());
+        // Both personal backends expose names to gjob attach/close-sessions.
+        // Shared and in-memory executors have a separate namespace.
+        if matches!(self.executor.kind(), "tmux" | "process") {
+            reserved_names.extend(gflow::tmux::get_all_session_names());
+        }
         reserved_names
     }
 
@@ -191,6 +199,9 @@ impl SchedulerRuntime {
     }
 
     fn prepare_run_name(&self, job: &mut Job, job_id: u32, reserved_names: &mut HashSet<String>) {
+        if let Some(shared) = &mut job.shared {
+            shared.attempt = None;
+        }
         let requested = job.run_name.as_ref().map(|name| name.as_str());
         let allocated = self.allocate_run_name(job_id, requested, reserved_names);
 
@@ -229,6 +240,7 @@ impl SchedulerRuntime {
     pub async fn submit_jobs(
         &mut self,
         jobs: Vec<Job>,
+        snapshot: Option<(uuid::Uuid, gflow::core::scheduler::Environment)>,
     ) -> Result<(Vec<(u32, String, String)>, Vec<Job>, u32)> {
         let batch_size = jobs.len();
         if batch_size > 1000 {
@@ -255,6 +267,9 @@ impl SchedulerRuntime {
             normalized_jobs.push(job);
         }
 
+        if let Some((id, environment)) = snapshot {
+            self.scheduler.environments.insert(id, environment);
+        }
         let mut results = Vec::with_capacity(normalized_jobs.len());
         let mut submitted_jobs = Vec::with_capacity(normalized_jobs.len());
 
@@ -273,7 +288,20 @@ impl SchedulerRuntime {
         Ok((results, submitted_jobs, next_id))
     }
 
+    // A runner result or tmux callback can arrive before the rest of its
+    // process group exits. Only the timeout monitor can settle that group.
+    fn can_settle(&mut self, job_id: u32) -> bool {
+        if matches!(self.timing_out.get(&job_id), Some(Some(_))) {
+            return false;
+        }
+        self.timing_out.remove(&job_id);
+        true
+    }
+
     pub async fn finish_job(&mut self, job_id: u32) -> bool {
+        if !self.can_settle(job_id) {
+            return false;
+        }
         let finished = self.scheduler.finish_job(job_id).is_some();
         if finished {
             self.mark_dirty();
@@ -287,6 +315,9 @@ impl SchedulerRuntime {
     }
 
     pub async fn fail_job(&mut self, job_id: u32) -> Option<Option<u32>> {
+        if !self.can_settle(job_id) {
+            return None;
+        }
         let result = self.finalize_job_with_retry(job_id, JobState::Failed).await;
         if result.is_some() {
             if let Some(job) = self.scheduler.get_job(job_id) {
@@ -297,6 +328,9 @@ impl SchedulerRuntime {
     }
 
     pub async fn explicit_fail_job(&mut self, job_id: u32) -> bool {
+        if !self.can_settle(job_id) {
+            return false;
+        }
         let result = self.scheduler.fail_job(job_id);
         if result {
             self.mark_dirty();
@@ -320,6 +354,18 @@ impl SchedulerRuntime {
     }
 
     pub async fn cancel_job(&mut self, job_id: u32) -> bool {
+        if !self.can_settle(job_id) {
+            return false;
+        }
+        #[cfg(target_os = "linux")]
+        if self.is_shared()
+            && self
+                .scheduler
+                .get_job_runtime(job_id)
+                .is_some_and(|rt| rt.state == JobState::Running)
+        {
+            return self.request_stop(job_id, gflow::core::job::AttemptPhase::Canceling);
+        }
         if let Some((was_running, _run_name)) = self.scheduler.cancel_job(job_id, None) {
             self.mark_dirty();
 
@@ -389,6 +435,9 @@ impl SchedulerRuntime {
     pub fn update_job_max_concurrent(&mut self, job_id: u32, max_concurrent: usize) -> Option<Job> {
         let (_spec, rt) = self.scheduler.get_job_parts_mut(job_id)?;
         rt.max_concurrent = Some(max_concurrent);
+        if rt.state == JobState::Queued {
+            rt.invalidate_decision();
+        }
         self.mark_dirty();
         self.scheduler.get_job(job_id)
     }
@@ -434,11 +483,19 @@ impl SchedulerRuntime {
 
             // Apply updates (spec)
             if let Some(command) = request.command {
+                if let Some(shared) = &mut spec.shared {
+                    shared.argv.clear();
+                    spec.script = None;
+                }
                 spec.command = Some(CompactString::from(command));
                 updated_fields.push("command".to_string());
             }
 
             if let Some(script) = request.script {
+                if let Some(shared) = &mut spec.shared {
+                    shared.argv.clear();
+                    spec.command = None;
+                }
                 spec.script = Some(Box::new(script));
                 updated_fields.push("script".to_string());
             }
@@ -509,6 +566,9 @@ impl SchedulerRuntime {
             if let Some(notifications) = request.notifications {
                 spec.notifications = notifications;
                 updated_fields.push("notifications".to_string());
+            }
+            if rt.state == JobState::Queued && !updated_fields.is_empty() {
+                rt.invalidate_decision();
             }
         };
 

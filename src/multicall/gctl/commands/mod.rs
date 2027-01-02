@@ -20,7 +20,35 @@ pub async fn handle_commands(
     config: &Config,
     command: cli::Commands,
 ) -> Result<()> {
+    #[cfg(target_os = "linux")]
+    use crate::multicall::shared::{self, ChangeMember, Role};
     match command {
+        #[cfg(target_os = "linux")]
+        cli::Commands::Members | cli::Commands::Approve { .. } | cli::Commands::Revoke { .. } => {
+            let change = match command {
+                cli::Commands::Approve { user, admin } => Some(ChangeMember {
+                    uid: shared::user_id(&user)?,
+                    role: Some(if admin { Role::Admin } else { Role::Member }),
+                }),
+                cli::Commands::Revoke { user } => Some(ChangeMember {
+                    uid: shared::user_id(&user)?,
+                    role: None,
+                }),
+                _ => None,
+            };
+            let roles: std::collections::BTreeMap<u32, Role> =
+                client.manage_queue(shared::MEMBERS, &change).await?;
+            for (id, role) in roles {
+                println!("{}\t{}\t{:?}", shared::username(id), id, role);
+            }
+        }
+        #[cfg(target_os = "linux")]
+        cli::Commands::Reclaim { job_id } => {
+            client
+                .manage_queue::<()>(&format!("/queue/reclaim/{job_id}"), &())
+                .await?;
+            println!("Released the detached lease for job {job_id}. Its exit status is unknown.");
+        }
         cli::Commands::SetGpus { gpu_spec } => {
             set_gpus::handle_set_gpus(client, &gpu_spec).await?;
         }

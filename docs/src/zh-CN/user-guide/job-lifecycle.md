@@ -82,16 +82,21 @@ flowchart LR
 
 | 状态 | 原因 | 描述 |
 |------|------|------|
-| Queued | `WaitingForDependency` | 任务正在等待父任务完成 |
-| Queued | `WaitingForGpu` (`Resources`) | 任务正在等待可用 GPU |
-| Queued | `WaitingForMemory` (`Resources`) | 任务正在等待可用主机内存 |
-| Queued | `WaitingForResources` | 任务正在等待其他调度器管理的资源或限制 |
-| Hold | `JobHeldUser` | 任务被用户暂停 |
+| Queued | `After #41` | 等待前置任务 41 成功完成 |
+| Queued | `1 GPU short` | 还缺一张符合要求的 GPU |
+| Queued | `Exceeds 2 GPUs` | 申请量超过当前开放的两张卡 |
+| Queued | `May delay #42` | 现在启动可能推迟多卡任务 42 |
+| Queued | `Reserved GPUs` / `Hits reservation` | 当前预约限制 / 运行窗口与未来预约冲突 |
+| Queued | `RAM short` / `VRAM short` | 主机内存 / 单卡可分配显存不足 |
+| Queued | `Group limit` / `Quota reached` | 任务组并发数或配额限制 |
+| Queued | `Runner offline` | 提交者的执行端未连接 |
+| Queued | `GPU check error` | 无法核实 GPU 状态 |
+| Hold | `Held` | 任务已被挂起 |
 | Cancelled | `CancelledByUser` | 用户明确取消了任务 |
 | Cancelled | `DependencyFailed:<job_id>` | 任务因任务 `<job_id>` 失败而自动取消 |
 | Cancelled | `SystemError:<msg>` | 任务因系统错误而取消 |
 
-使用 `gjob show <job_id>` 或 `gqueue -f JOBID,ST,REASON` 查看原因。
+使用 `gjob show <job_id>` 或 `gqueue` 查看原因。
 
 ## 状态检查工作流
 
@@ -102,13 +107,13 @@ flowchart LR
 showToolbar: true
 ---
 flowchart TD
-    Check([运行 gqueue -f JOBID,ST,REASON]) --> State{当前状态？}
+    Check([运行 gqueue]) --> State{当前状态？}
 
     State -->|Queued| QueuedReason{原因？}
-    QueuedReason -->|WaitingForDependency| Dep[检查父任务<br/>gqueue -t]
-    QueuedReason -->|WaitingForGpu| GpuRes[检查 GPU 可用性<br/>ginfo]
-    QueuedReason -->|WaitingForMemory| MemRes["检查主机内存压力<br/>gqueue --format 'JOBID,NAME,ST,MEMORY,NODELIST(REASON)'"]
-    QueuedReason -->|WaitingForResources| Res[检查预约或组并发限制<br/>ginfo]
+    QueuedReason -->|Dependencies| Dep[检查父任务<br/>gqueue -t]
+    QueuedReason -->|GPU shortage| GpuRes[检查 GPU 可用性<br/>ginfo]
+    QueuedReason -->|RAM short| MemRes["检查主机内存压力<br/>gqueue --format 'JOBID,NAME,ST,MEMORY,NODELIST(REASON)'"]
+    QueuedReason -->|Reservations or limits| Res[检查预约或组并发限制<br/>ginfo]
     Dep --> Recheck([稍后再检查])
     Res --> Recheck
 

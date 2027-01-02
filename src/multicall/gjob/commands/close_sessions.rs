@@ -16,6 +16,12 @@ pub async fn handle_close_sessions(
     pattern: &Option<String>,
     all: bool,
 ) -> Result<()> {
+    // Shared jobs never use the submitter's default tmux server.
+    #[cfg(target_os = "linux")]
+    if crate::multicall::shared::Queue::selected()?.is_some() {
+        println!("Shared job sessions close automatically. Use 'gcancel <id>' to stop a job.");
+        return Ok(());
+    }
     let mut sessions_to_close = HashSet::new();
 
     // For -a flag, get existing tmux sessions and exclude running jobs

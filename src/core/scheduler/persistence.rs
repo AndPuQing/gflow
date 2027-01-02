@@ -64,6 +64,7 @@ struct SchedulerSerde {
     pub version: u32,
     pub job_specs: Vec<JobSpec>,
     pub job_runtimes: Vec<JobRuntime>,
+    pub environments: HashMap<uuid::Uuid, Environment>,
     #[serde(deserialize_with = "deserialize_jobs", default)]
     pub jobs: Vec<Job>,
     pub(crate) state_path: PathBuf,
@@ -93,6 +94,7 @@ impl Default for SchedulerSerde {
             version: crate::core::migrations::CURRENT_VERSION,
             job_specs: Vec::new(),
             job_runtimes: Vec::new(),
+            environments: HashMap::new(),
             jobs: Vec::new(),
             state_path: PathBuf::from("state.json"),
             next_job_id: 1,
@@ -111,8 +113,11 @@ impl Default for Scheduler {
             version: crate::core::migrations::CURRENT_VERSION,
             job_specs: Vec::new(),
             job_runtimes: Vec::new(),
+            environments: HashMap::new(),
             executor: None,
             gpu_slots: HashMap::new(),
+            gpu_topology: GpuTopology::default(),
+            backfill: Default::default(),
             total_memory_mb: 16 * 1024,
             available_memory_mb: 16 * 1024,
             state_path: PathBuf::from("state.json"),
@@ -197,8 +202,11 @@ impl<'de> Deserialize<'de> for Scheduler {
             version: persisted.version,
             job_specs,
             job_runtimes,
+            environments: persisted.environments,
             executor: None,
             gpu_slots: HashMap::new(),
+            gpu_topology: GpuTopology::default(),
+            backfill: Default::default(),
             total_memory_mb: 16 * 1024,
             available_memory_mb: 16 * 1024,
             state_path: persisted.state_path,
@@ -242,6 +250,7 @@ impl Scheduler {
         self.allowed_gpu_indices = loaded.allowed_gpu_indices;
         self.reservations = std::mem::take(&mut loaded.reservations);
         self.next_reservation_id = loaded.next_reservation_id;
+        self.environments = std::mem::take(&mut loaded.environments);
         self.fair_share_usage = std::mem::take(&mut loaded.fair_share_usage);
         self.quota_overrides = std::mem::take(&mut loaded.quota_overrides);
 

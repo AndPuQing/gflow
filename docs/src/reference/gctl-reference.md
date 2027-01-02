@@ -11,6 +11,19 @@ gctl completion <shell>
 
 ## Commands
 
+### Shared queue administration (Linux)
+
+The [queue](../user-guide/multi-user) owner and admins can list requests, approve and revoke members. Only the owner can appoint or demote admins. Finish the member's jobs before revoking access.
+
+```bash
+gctl members
+gctl approve alice
+gctl approve --admin alice
+gctl revoke carol
+```
+
+Use `gctl reclaim <job_id>` only after verifying that the job supervisor and all its descendants have exited. It does not kill processes. It requires a 15-second absence and idle NVML readings for every leased GPU, then marks the job `Unknown`. Shared mode disables `gctl gpu-process` overrides.
+
 ### `gctl show-gpus`
 
 Show per-GPU status, including whether a GPU is restricted.

@@ -23,7 +23,7 @@ Minimal example:
 host = "localhost"
 port = 59000
 # gpus = [0, 2]
-# gpu_allocation_strategy = "sequential" # or "random"
+# gpu_allocation_strategy = "topology" # also "sequential" or "random"
 # gpu_poll_interval_secs = 10
 ```
 
@@ -74,10 +74,12 @@ Config file:
 
 ```toml
 [daemon]
-gpu_allocation_strategy = "sequential" # default
+gpu_allocation_strategy = "topology" # default
+# gpu_allocation_strategy = "sequential"
 # gpu_allocation_strategy = "random"
 ```
 
+- `topology` favors fast connections for the current job and keeps idle GPU groups intact when placements tie. See [GPU management](./gpu-management).
 - `sequential`: deterministic, prefer lower GPU indices first.
 - `random`: randomize GPU selection order each scheduling cycle.
 
@@ -136,7 +138,7 @@ For allocation strategy:
 1. CLI flag (`gflowd up --gpu-allocation-strategy ...`)
 2. Env var (`GFLOW_DAEMON__GPU_ALLOCATION_STRATEGY=...`)
 3. Config file (`daemon.gpu_allocation_strategy = "..."`)
-4. Default: `sequential`
+4. The default is `topology`.
 
 For GPU poll interval:
 1. CLI flag (`gflowd up --gpu-poll-interval-secs ...`)
@@ -177,6 +179,26 @@ GFLOW_DAEMON__FAIR_SHARE__HALF_LIFE_SECS=86400
 ```
 
 With a single user, fair-share has no observable effect.
+
+#### Multi-GPU backfill
+
+Backfill is enabled by default in personal and shared queues. Configure it on
+the machine running `gflowd` and restart the daemon to apply changes.
+
+```toml
+[daemon.backfill]
+enabled = true
+untimed_grace_secs = 300
+```
+
+When enough running jobs have time limits, the scheduler can immediately
+[let shorter jobs use the gap](gpu-management.md#backfill).
+If a necessary GPU has no known release time, the scheduler allows other jobs
+to start for `untimed_grace_secs` seconds from submission or the scheduled
+start (`--begin`), whichever is later. It then collects eligible GPUs as they
+become free. Set the grace period to `0` to start collecting immediately.
+Set `enabled = false` to let any job that fits the current resources start
+in queue order.
 
 ## Timezone
 

@@ -40,6 +40,10 @@ pub struct DaemonIdentity {
 
 /// Path of the flock lock file used to host the daemon without tmux.
 pub fn daemon_lock_path() -> Result<PathBuf> {
+    #[cfg(target_os = "linux")]
+    if crate::multicall::shared::Queue::selected()?.is_some() {
+        return Ok(crate::multicall::shared::queue_dir()?.join("gflowd.lock"));
+    }
     Ok(gflow::paths::get_runtime_dir()?.join("gflowd.lock"))
 }
 
@@ -212,6 +216,10 @@ mod tests {
 
     #[test]
     fn acquire_then_release_inverts_lock() {
+        // A concurrent fork in another test can inherit a flock until exec.
+        if !crate::test_support::enter() {
+            return;
+        }
         let dir = temp_lock_dir();
         let path = dir.path().join("gflowd.lock");
 
@@ -226,6 +234,9 @@ mod tests {
 
     #[test]
     fn lock_auto_released_on_crash_semantics() {
+        if !crate::test_support::enter() {
+            return;
+        }
         let dir = temp_lock_dir();
         let path = dir.path().join("gflowd.lock");
 

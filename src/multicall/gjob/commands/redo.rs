@@ -159,7 +159,9 @@ pub(crate) fn build_redo_job(original_job: &Job, options: &RedoJobOptions) -> Jo
     builder = builder.redone_from(Some(original_job.id));
     builder = builder.submitted_by(gflow::platform::get_current_username());
 
-    builder.build()
+    let mut job = builder.build();
+    job.shared = original_job.shared.clone();
+    job
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -431,7 +433,8 @@ async fn redo_with_cascade(
         builder = builder.submitted_by(username);
 
         // Build and submit the job
-        let new_job = builder.build();
+        let mut new_job = builder.build();
+        new_job.shared = cascade_job.shared.clone();
         let response = client.add_job(new_job).await.context(format!(
             "Failed to submit cascade job for {}",
             cascade_job.id

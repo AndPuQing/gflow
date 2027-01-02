@@ -1,23 +1,13 @@
 use crate::core::info::{DaemonStatus, IgnoredGpuProcess, SchedulerInfo};
 use crate::core::job::{DependencyMode, Job, JobNotifications};
+#[cfg(target_os = "linux")]
+use crate::multicall::shared::{self, Queue};
 use anyhow::{anyhow, Context};
 use reqwest::{Client as ReqwestClient, StatusCode};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::Duration;
-
-/// Checks if an error is a connection error and returns a user-friendly message
-fn connection_error_context(err: reqwest::Error) -> anyhow::Error {
-    if err.is_connect() {
-        anyhow!(
-            "Could not connect to gflowd server. Is the server running?\n\
-             Hint: Start the server with 'gflowd up'"
-        )
-    } else {
-        err.into()
-    }
-}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct JobSubmitResponse {
@@ -81,6 +71,16 @@ pub struct UpdateJobRequest {
     pub notifications: Option<JobNotifications>,
 }
 
+#[derive(Serialize, Deserialize)]
+#[serde(untagged)]
+pub(crate) enum JobBatch {
+    Personal(Vec<Job>),
+    Shared {
+        jobs: Vec<Job>,
+        environment: crate::core::scheduler::Environment,
+    },
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UpdateJobResponse {
     pub job: Job,
@@ -120,6 +120,10 @@ pub struct UsageStats {
 pub struct Client {
     client: ReqwestClient,
     base_url: String,
+    #[cfg(target_os = "linux")]
+    pub(crate) queue: Option<Queue>,
+    #[cfg(target_os = "linux")]
+    tmux: bool,
 }
 
 impl Client {
@@ -127,9 +131,114 @@ impl Client {
         crate::tls::ensure_rustls_provider_installed();
         let host = &config.daemon.host;
         let port = config.daemon.port;
-        let base_url = format!("http://{host}:{port}");
-        let client = ReqwestClient::new();
-        Ok(Self { client, base_url })
+        #[cfg(target_os = "linux")]
+        let queue = Queue::selected()?;
+        let builder = ReqwestClient::builder();
+        #[cfg(target_os = "linux")]
+        let builder = if queue.is_some() {
+            builder.no_proxy().tls_certs_only([])
+        } else {
+            builder
+        };
+        Ok(Self {
+            client: builder.build()?,
+            base_url: format!("http://{host}:{port}"),
+            #[cfg(target_os = "linux")]
+            queue,
+            #[cfg(target_os = "linux")]
+            tmux: config.executor.r#type == crate::config::ExecutorType::Tmux,
+        })
+    }
+
+    pub(crate) fn is_shared(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        return self.queue.is_some();
+        #[cfg(not(target_os = "linux"))]
+        false
+    }
+
+    async fn send(&self, request: reqwest::RequestBuilder) -> anyhow::Result<reqwest::Response> {
+        #[cfg(target_os = "linux")]
+        if let Some(queue) = self.queue {
+            let response =
+                tokio::time::timeout(Duration::from_secs(15), queue.send(request)).await??;
+            if matches!(
+                response.status(),
+                StatusCode::FORBIDDEN | StatusCode::CONFLICT | StatusCode::UPGRADE_REQUIRED
+            ) {
+                return Err(anyhow!(
+                    "{}: {}",
+                    response.status(),
+                    Self::extract_error_message(response).await
+                ));
+            }
+            return Ok(response);
+        }
+        request
+            .send()
+            .await
+            .map_err(|err| self.connection_error_context(err))
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) async fn manage_queue<T: serde::de::DeserializeOwned>(
+        &self,
+        path: &str,
+        value: &impl Serialize,
+    ) -> anyhow::Result<T> {
+        anyhow::ensure!(
+            self.is_shared(),
+            "Use 'gflowd up --share' or 'gflowd join USER' first"
+        );
+        let response = self
+            .send(
+                self.client
+                    .post(format!("http://localhost{path}"))
+                    .json(value),
+            )
+            .await?;
+        if !response.status().is_success() {
+            return Err(anyhow!("{}", Self::extract_error_message(response).await));
+        }
+        Ok(response.json().await?)
+    }
+
+    fn local_job(&self, mut job: Job) -> anyhow::Result<Job> {
+        #[cfg(target_os = "linux")]
+        if let Some(queue) = self.queue {
+            if let Some(meta) = job.shared.as_mut() {
+                anyhow::ensure!(meta.owner_uid == shared::uid(), "Unexpected job owner");
+                meta.log_path = shared::record(queue, meta.token, job.id)?.with_extension("log");
+            }
+        }
+        Ok(job)
+    }
+    fn local_jobs(&self, jobs: Vec<Job>) -> anyhow::Result<Vec<Job>> {
+        if !self.is_shared() {
+            return Ok(jobs);
+        }
+        jobs.into_iter().map(|j| self.local_job(j)).collect()
+    }
+
+    fn connection_error_context(&self, err: reqwest::Error) -> anyhow::Error {
+        if !err.is_connect() {
+            return err.into();
+        }
+        anyhow!(
+            "Could not connect to gflowd server. Is the server running?\n\
+             Hint: Start the server with 'gflowd up'"
+        )
+    }
+
+    pub(crate) fn current_username(&self) -> String {
+        #[cfg(target_os = "linux")]
+        if self.is_shared() {
+            use nix::unistd::{Uid, User};
+            if let Ok(Some(user)) = User::from_uid(Uid::effective()) {
+                return user.name;
+            }
+        }
+        crate::platform::get_current_username()
     }
 
     /// Helper to extract error message from response
@@ -150,12 +259,7 @@ impl Client {
     }
 
     async fn post_expect_success(&self, path: String, action: &str) -> anyhow::Result<()> {
-        let response = self
-            .client
-            .post(path)
-            .send()
-            .await
-            .map_err(connection_error_context)?;
+        let response = self.send(self.client.post(path)).await?;
 
         if !response.status().is_success() {
             let status = response.status();
@@ -177,15 +281,12 @@ impl Client {
     /// If parameters are provided, queries from database with pagination support.
     pub async fn list_jobs(&self) -> anyhow::Result<Vec<Job>> {
         let jobs = self
-            .client
-            .get(format!("{}/jobs", self.base_url))
-            .send()
-            .await
-            .map_err(connection_error_context)?
+            .send(self.client.get(format!("{}/jobs", self.base_url)))
+            .await?
             .json::<Vec<Job>>()
             .await
             .context("Failed to parse jobs from response")?;
-        Ok(jobs)
+        self.local_jobs(jobs)
     }
 
     /// List jobs using the daemon's query parameters:
@@ -216,11 +317,13 @@ impl Client {
 
         // Try to parse as PaginatedJobsResponse first
         if let Ok(paginated) = serde_json::from_str::<PaginatedJobsResponse>(&response_text) {
-            Ok(paginated.jobs)
+            self.local_jobs(paginated.jobs)
         } else {
             // Fall back to direct Vec<Job> for backward compatibility
-            serde_json::from_str::<Vec<Job>>(&response_text)
-                .context("Failed to parse jobs from response")
+            self.local_jobs(
+                serde_json::from_str::<Vec<Job>>(&response_text)
+                    .context("Failed to parse jobs from response")?,
+            )
         }
     }
 
@@ -243,26 +346,26 @@ impl Client {
             .json::<Vec<Job>>()
             .await
             .context("Failed to parse jobs from response")?;
-        Ok(Some((jobs, total)))
+        Ok(Some((self.local_jobs(jobs)?, total)))
     }
 
     async fn request_jobs(&self, query: &ListJobsQuery) -> anyhow::Result<reqwest::Response> {
-        self.client
-            .get(format!("{}/jobs", self.base_url))
-            .query(query)
-            .send()
-            .await
-            .map_err(connection_error_context)
+        self.send(
+            self.client
+                .get(format!("{}/jobs", self.base_url))
+                .query(query),
+        )
+        .await
     }
 
     pub async fn get_job(&self, job_id: u32) -> anyhow::Result<Option<Job>> {
         tracing::debug!("Getting job {job_id}");
         let response = self
-            .client
-            .get(format!("{}/jobs/{}", self.base_url, job_id))
-            .send()
-            .await
-            .map_err(connection_error_context)?;
+            .send(
+                self.client
+                    .get(format!("{}/jobs/{}", self.base_url, job_id)),
+            )
+            .await?;
 
         if response.status() == StatusCode::NOT_FOUND {
             return Ok(None);
@@ -272,18 +375,29 @@ impl Client {
             .json::<Job>()
             .await
             .context("Failed to parse job from response")?;
-        Ok(Some(job))
+        anyhow::ensure!(
+            !self.is_shared() || (job.id == job_id && job.shared.is_some()),
+            "Shared job identity mismatch"
+        );
+        Ok(Some(self.local_job(job)?))
     }
 
     pub async fn add_job(&self, job: Job) -> anyhow::Result<JobSubmitResponse> {
-        tracing::debug!("Adding job: {job:?}");
+        #[cfg(target_os = "linux")]
+        if self.is_shared() {
+            return self
+                .add_jobs(vec![job])
+                .await?
+                .pop()
+                .context("Missing shared job response");
+        }
         let response = self
-            .client
-            .post(format!("{}/jobs", self.base_url))
-            .json(&job)
-            .send()
-            .await
-            .map_err(connection_error_context)?;
+            .send(
+                self.client
+                    .post(format!("{}/jobs", self.base_url))
+                    .json(&job),
+            )
+            .await?;
 
         // Check if the response is successful
         if !response.status().is_success() {
@@ -291,11 +405,10 @@ impl Client {
             return Err(anyhow::anyhow!("Failed to add job: {}", error_msg));
         }
 
-        let job_response: JobSubmitResponse = response
+        response
             .json()
             .await
-            .context("Failed to parse response json")?;
-        Ok(job_response)
+            .context("Failed to parse response json")
     }
 
     /// Submit multiple jobs in a batch
@@ -304,14 +417,24 @@ impl Client {
             return Ok(Vec::new());
         }
 
-        tracing::debug!("Adding {} jobs in batch", jobs.len());
+        #[cfg(target_os = "linux")]
+        if let Some(queue) = self.queue {
+            let batch = shared::runner::submission(jobs, self.tmux)?;
+            let ids: Vec<JobSubmitResponse> = self.manage_queue("/jobs/batch", &batch).await?;
+            if let Err(error) = shared::runner::wake(queue).await {
+                // The queue already owns this submission. Return the assigned
+                // IDs so callers do not submit the same jobs again.
+                eprintln!("Warning: jobs accepted, but the local runner could not start ({error:#}). Run 'gbatch true' to reconnect after fixing the problem.");
+            }
+            return Ok(ids);
+        }
         let response = self
-            .client
-            .post(format!("{}/jobs/batch", self.base_url))
-            .json(&jobs)
-            .send()
-            .await
-            .map_err(connection_error_context)?;
+            .send(
+                self.client
+                    .post(format!("{}/jobs/batch", self.base_url))
+                    .json(&jobs),
+            )
+            .await?;
 
         // Check if the response is successful
         if !response.status().is_success() {
@@ -319,11 +442,10 @@ impl Client {
             return Err(anyhow::anyhow!("Failed to add batch jobs: {}", error_msg));
         }
 
-        let job_responses: Vec<JobSubmitResponse> = response
+        response
             .json()
             .await
-            .context("Failed to parse batch response json")?;
-        Ok(job_responses)
+            .context("Failed to parse batch response json")
     }
 
     pub async fn finish_job(&self, job_id: u32) -> anyhow::Result<()> {
@@ -398,12 +520,12 @@ impl Client {
         tracing::debug!("Updating job {job_id}");
 
         let response = self
-            .client
-            .patch(format!("{}/jobs/{}", self.base_url, job_id))
-            .json(&request)
-            .send()
-            .await
-            .map_err(connection_error_context)?;
+            .send(
+                self.client
+                    .patch(format!("{}/jobs/{}", self.base_url, job_id))
+                    .json(&request),
+            )
+            .await?;
 
         if !response.status().is_success() {
             let error_msg = Self::extract_error_message(response).await;
@@ -420,12 +542,20 @@ impl Client {
 
     pub async fn get_job_log_path(&self, job_id: u32) -> anyhow::Result<Option<String>> {
         tracing::debug!("Getting log path for job {job_id}");
+        if self.is_shared() {
+            return Ok(self
+                .get_job(job_id)
+                .await?
+                .and_then(|job| job.shared)
+                .filter(|s| s.log_path.is_file())
+                .map(|s| s.log_path.to_string_lossy().into_owned()));
+        }
         let response = self
-            .client
-            .get(format!("{}/jobs/{}/log", self.base_url, job_id))
-            .send()
-            .await
-            .map_err(connection_error_context)?;
+            .send(
+                self.client
+                    .get(format!("{}/jobs/{}/log", self.base_url, job_id)),
+            )
+            .await?;
         let status = response.status();
         if status == StatusCode::OK {
             response
@@ -464,10 +594,9 @@ impl Client {
         if !params.is_empty() {
             request = request.query(&params);
         }
-        let stats = request
-            .send()
-            .await
-            .map_err(connection_error_context)?
+        let stats = self
+            .send(request)
+            .await?
             .json::<UsageStats>()
             .await
             .context("Failed to parse stats from response")?;
@@ -477,38 +606,41 @@ impl Client {
     pub async fn get_info(&self) -> anyhow::Result<SchedulerInfo> {
         tracing::debug!("Getting scheduler info");
         let info = self
-            .client
-            .get(format!("{}/info", self.base_url))
-            .send()
-            .await
-            .map_err(connection_error_context)?
+            .send(self.client.get(format!("{}/info", self.base_url)))
+            .await?
             .json::<SchedulerInfo>()
             .await
             .context("Failed to parse info from response")?;
         Ok(info)
     }
 
-    pub async fn get_health(&self) -> anyhow::Result<StatusCode> {
+    async fn health_response(&self) -> anyhow::Result<reqwest::Response> {
         tracing::debug!("Getting health status");
-        let health = self
-            .client
-            .get(format!("{}/health", self.base_url))
-            .send()
+        self.send(self.client.get(format!("{}/health", self.base_url)))
             .await
-            .map_err(connection_error_context)?
-            .status();
-        Ok(health)
+    }
+
+    pub async fn get_health(&self) -> anyhow::Result<StatusCode> {
+        Ok(self.health_response().await?.status())
+    }
+
+    /// A recovering scheduler is reachable but cannot yet accept jobs.
+    pub(crate) async fn is_ready(&self) -> anyhow::Result<bool> {
+        let body = self
+            .health_response()
+            .await?
+            .error_for_status()?
+            .json::<serde_json::Value>()
+            .await?;
+        Ok(body["status"] == "ok")
     }
 
     /// Fetch the rich daemon summary (`GET /status`) used by `gflowd status`.
     pub async fn get_daemon_status(&self) -> anyhow::Result<DaemonStatus> {
         tracing::debug!("Getting daemon status");
         let status = self
-            .client
-            .get(format!("{}/status", self.base_url))
-            .send()
-            .await
-            .map_err(connection_error_context)?
+            .send(self.client.get(format!("{}/status", self.base_url)))
+            .await?
             .error_for_status()
             .context("daemon status request failed")?
             .json::<DaemonStatus>()
@@ -519,12 +651,7 @@ impl Client {
 
     pub async fn get_health_with_pid(&self) -> anyhow::Result<Option<u32>> {
         tracing::debug!("Getting health status with PID");
-        let response = self
-            .client
-            .get(format!("{}/health", self.base_url))
-            .send()
-            .await
-            .map_err(connection_error_context)?;
+        let response = self.health_response().await?;
 
         if !response.status().is_success() {
             return Ok(None);
@@ -550,12 +677,12 @@ impl Client {
             username
         );
         let response = self
-            .client
-            .get(format!("{}/jobs/resolve-dependency", self.base_url))
-            .query(&[("username", username), ("shorthand", shorthand)])
-            .send()
-            .await
-            .map_err(connection_error_context)?;
+            .send(
+                self.client
+                    .get(format!("{}/jobs/resolve-dependency", self.base_url))
+                    .query(&[("username", username), ("shorthand", shorthand)]),
+            )
+            .await?;
 
         if !response.status().is_success() {
             let error_msg = Self::extract_error_message(response).await;
@@ -587,12 +714,12 @@ impl Client {
         });
 
         let response = self
-            .client
-            .post(format!("{}/gpus", self.base_url))
-            .json(&request_body)
-            .send()
-            .await
-            .map_err(connection_error_context)?;
+            .send(
+                self.client
+                    .post(format!("{}/gpus", self.base_url))
+                    .json(&request_body),
+            )
+            .await?;
 
         if !response.status().is_success() {
             let error_msg = Self::extract_error_message(response).await;
@@ -605,11 +732,8 @@ impl Client {
     pub async fn list_ignored_gpu_processes(&self) -> anyhow::Result<Vec<IgnoredGpuProcess>> {
         tracing::debug!("Listing ignored GPU processes");
         let response = self
-            .client
-            .get(format!("{}/gpu-processes", self.base_url))
-            .send()
-            .await
-            .map_err(connection_error_context)?;
+            .send(self.client.get(format!("{}/gpu-processes", self.base_url)))
+            .await?;
 
         if !response.status().is_success() {
             let error_msg = Self::extract_error_message(response).await;
@@ -653,12 +777,12 @@ impl Client {
         });
 
         let response = self
-            .client
-            .post(format!("{}/gpu-processes/{}", self.base_url, action))
-            .json(&request_body)
-            .send()
-            .await
-            .map_err(connection_error_context)?;
+            .send(
+                self.client
+                    .post(format!("{}/gpu-processes/{}", self.base_url, action))
+                    .json(&request_body),
+            )
+            .await?;
 
         if !response.status().is_success() {
             let error_msg = Self::extract_error_message(response).await;
@@ -684,15 +808,15 @@ impl Client {
         });
 
         let response = self
-            .client
-            .post(format!(
-                "{}/groups/{}/max-concurrency",
-                self.base_url, group_id
-            ))
-            .json(&request_body)
-            .send()
-            .await
-            .map_err(connection_error_context)?;
+            .send(
+                self.client
+                    .post(format!(
+                        "{}/groups/{}/max-concurrency",
+                        self.base_url, group_id
+                    ))
+                    .json(&request_body),
+            )
+            .await?;
 
         if !response.status().is_success() {
             let error_msg = Self::extract_error_message(response).await;
@@ -719,11 +843,8 @@ impl Client {
     /// List quota subjects with effective limits and current usage.
     pub async fn list_quotas(&self) -> anyhow::Result<serde_json::Value> {
         let response = self
-            .client
-            .get(format!("{}/quotas", self.base_url))
-            .send()
-            .await
-            .map_err(connection_error_context)?;
+            .send(self.client.get(format!("{}/quotas", self.base_url)))
+            .await?;
 
         if !response.status().is_success() {
             let error_msg = Self::extract_error_message(response).await;
@@ -750,12 +871,12 @@ impl Client {
         });
 
         let response = self
-            .client
-            .put(format!("{}/quotas", self.base_url))
-            .json(&request_body)
-            .send()
-            .await
-            .map_err(connection_error_context)?;
+            .send(
+                self.client
+                    .put(format!("{}/quotas", self.base_url))
+                    .json(&request_body),
+            )
+            .await?;
 
         if !response.status().is_success() {
             let error_msg = Self::extract_error_message(response).await;
@@ -772,12 +893,7 @@ impl Client {
             url.push_str(&format!("&name={}", name));
         }
 
-        let response = self
-            .client
-            .delete(url)
-            .send()
-            .await
-            .map_err(connection_error_context)?;
+        let response = self.send(self.client.delete(url)).await?;
 
         if !response.status().is_success() {
             let error_msg = Self::extract_error_message(response).await;
@@ -814,12 +930,12 @@ impl Client {
         }
 
         let response = self
-            .client
-            .post(format!("{}/reservations", self.base_url))
-            .json(&request_body)
-            .send()
-            .await
-            .map_err(connection_error_context)?;
+            .send(
+                self.client
+                    .post(format!("{}/reservations", self.base_url))
+                    .json(&request_body),
+            )
+            .await?;
 
         if !response.status().is_success() {
             let error_msg = Self::extract_error_message(response).await;
@@ -865,12 +981,7 @@ impl Client {
             url.push_str(&query_params.join("&"));
         }
 
-        let response = self
-            .client
-            .get(&url)
-            .send()
-            .await
-            .map_err(connection_error_context)?;
+        let response = self.send(self.client.get(&url)).await?;
 
         if !response.status().is_success() {
             let error_msg = Self::extract_error_message(response).await;
@@ -891,11 +1002,11 @@ impl Client {
         id: u32,
     ) -> anyhow::Result<Option<crate::core::reservation::GpuReservation>> {
         let response = self
-            .client
-            .get(format!("{}/reservations/{}", self.base_url, id))
-            .send()
-            .await
-            .map_err(connection_error_context)?;
+            .send(
+                self.client
+                    .get(format!("{}/reservations/{}", self.base_url, id)),
+            )
+            .await?;
 
         if response.status() == StatusCode::NOT_FOUND {
             return Ok(None);
@@ -917,11 +1028,11 @@ impl Client {
     /// Cancel a GPU reservation
     pub async fn cancel_reservation(&self, id: u32) -> anyhow::Result<()> {
         let response = self
-            .client
-            .delete(format!("{}/reservations/{}", self.base_url, id))
-            .send()
-            .await
-            .map_err(connection_error_context)?;
+            .send(
+                self.client
+                    .delete(format!("{}/reservations/{}", self.base_url, id)),
+            )
+            .await?;
 
         if !response.status().is_success() {
             let error_msg = Self::extract_error_message(response).await;
@@ -949,7 +1060,6 @@ pub async fn get_job_or_warn(client: &Client, job_id: u32) -> anyhow::Result<Opt
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::Config;
     use crate::core::gpu_allocation::GpuAllocationStrategy;
     use crate::core::job::JobBuilder;
     use crate::core::reservation::GpuSpec;
@@ -958,12 +1068,22 @@ mod tests {
     use wiremock::matchers::{body_json, method, path, query_param};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
-    /// Build a `Client` pointed at the given mock server.
+    // An explicit loopback transport must never discover the developer's
+    // selected shared queue or route mock requests through their HTTP proxy.
+    fn loopback_client(port: u16) -> Client {
+        crate::tls::ensure_rustls_provider_installed();
+        Client {
+            client: ReqwestClient::builder().no_proxy().build().unwrap(),
+            base_url: format!("http://127.0.0.1:{port}"),
+            #[cfg(target_os = "linux")]
+            queue: None,
+            #[cfg(target_os = "linux")]
+            tmux: false,
+        }
+    }
+
     fn client_for(server: &MockServer) -> Client {
-        let mut config = Config::default();
-        config.daemon.host = "127.0.0.1".to_string();
-        config.daemon.port = server.address().port();
-        Client::build(&config).expect("failed to build client")
+        loopback_client(server.address().port())
     }
 
     /// A minimal job JSON the daemon would return for a queued job.
@@ -1022,11 +1142,12 @@ mod tests {
 
     #[tokio::test]
     async fn list_jobs_propagates_connection_error_with_friendly_message() {
-        let mut config = Config::default();
-        config.daemon.host = "127.0.0.1".to_string();
-        // Use a port that is almost certainly closed.
-        config.daemon.port = 1;
-        let client = Client::build(&config).expect("failed to build client");
+        // A bound, non-listening socket reserves the port for this test.
+        let socket =
+            socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None).unwrap();
+        let addr = std::net::SocketAddr::from(([127, 0, 0, 1], 0));
+        socket.bind(&addr.into()).unwrap();
+        let client = loopback_client(socket.local_addr().unwrap().as_socket().unwrap().port());
 
         let err = client.list_jobs().await.unwrap_err();
         assert!(err.to_string().contains("Could not connect to gflowd"));
@@ -1452,6 +1573,21 @@ mod tests {
         let client = client_for(&server);
         let status = client.get_health().await.expect("should get health");
         assert!(status.is_success());
+    }
+
+    #[tokio::test]
+    async fn readiness_waits_for_reconciliation_even_on_http_success() {
+        for (state, ready) in [("recovery", false), ("ok", true)] {
+            let server = MockServer::start().await;
+            Mock::given(method("GET"))
+                .and(path("/health"))
+                .respond_with(
+                    ResponseTemplate::new(200).set_body_json(serde_json::json!({"status": state})),
+                )
+                .mount(&server)
+                .await;
+            assert_eq!(client_for(&server).is_ready().await.unwrap(), ready);
+        }
     }
 
     #[tokio::test]

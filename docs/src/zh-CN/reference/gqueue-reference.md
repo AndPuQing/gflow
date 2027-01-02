@@ -55,14 +55,23 @@ gqueue -f JOBID,NAME,PROJECT,ST,TIMELIMIT,MEMORY,NODELIST(REASON)
 
 标准输出为终端时表格自动适配终端宽度（最宽列优先截断并加 `…`）；重定向到文件或管道时保留完整内容。`-f` 中任意字段可加 `:宽度` 后缀限制列宽（`:0` 显示完整），指定后跳过自适应。
 
-`gqueue -t` 示例输出：
+`gqueue -a -t` 示例输出：
 
 ```
 JOBID  NAME   ST  TIME      NODES  NODELIST(REASON)
 1      prep   CD  00:02:15  0      -
-├─2    train  R   00:10:03  1      0
-└─3    eval   PD  -         0      (WaitingForDependency)
+└─2    train  R   00:10:03  1      0
+  └─3  eval   PD  -         0      (After #2)
 ```
+
+## 调度原因
+
+`(1 GPU short)` 表示还缺一张符合要求的卡。排队中的任务并未分到部分 GPU。
+`(May delay #42)` 表示现在启动可能推迟任务 42。用 `gjob show <id>` 查看判断依据。
+
+脚本可以读取 `gqueue --output json` 的 `jobs[].scheduling.code` 和 `detail`。例如 `backfill_blocked` 的 `detail.blocking_job_id` 是受保护的任务号，`available_gap_secs` 为 `null` 表示释放时间未知，为 `0` 表示已无可用空档。原有 `reason` 字段保持兼容。`summary` 只用于展示。
+
+`evaluated_at` 使用 Unix 秒。`rank.position` 表示当轮检查顺序，实际启动顺序还受资源限制和回填影响。调度器仅在内存中保留最近一次判断。重启后、任务变更后或查看其他用户的任务时，`scheduling` 可能缺失。
 
 ## 选项
 

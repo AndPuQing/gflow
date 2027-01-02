@@ -203,10 +203,12 @@ pub(super) fn display_grouped_jobs(
     let states_order = [
         JobState::Running,
         JobState::Queued,
+        JobState::Hold,
         JobState::Finished,
         JobState::Failed,
         JobState::Cancelled,
         JobState::Timeout,
+        JobState::Unknown,
     ];
 
     let mut first = true;
@@ -234,28 +236,32 @@ fn colorize_state(state: &JobState) -> String {
         JobState::Hold => short.bold().to_string(),
         JobState::Failed => short.red().bold().to_string(),
         JobState::Timeout => short.underline().to_string(),
+        JobState::Unknown => short.to_string(),
         JobState::Cancelled => short.strikethrough().to_string(),
     }
 }
 
-/// Computes the reason why a job is in its current state for display
-pub(super) fn get_job_reason_display(job: &gflow::core::job::Job) -> String {
-    use gflow::core::job::JobStateReason;
+fn get_job_reason_display(job: &gflow::core::job::Job) -> String {
+    use gflow::core::job::JobStateReason as R;
 
-    // If job already has a reason set, use it (except for CancelledByUser)
-    if let Some(reason) = job.reason.as_deref() {
-        if matches!(reason, JobStateReason::CancelledByUser) {
-            return "-".to_string();
+    if matches!(job.state, JobState::Queued | JobState::Hold) {
+        if let Some(scheduling) = &job.scheduling {
+            return format!("({})", scheduling.decision);
         }
-        return format!("({})", reason);
+        // A redacted queue row or an older daemon may lack evidence.
+        if job.state == JobState::Hold {
+            return "(Held)".into();
+        }
+        match job.reason.as_deref() {
+            Some(R::RunnerDetached) => return "(Runner offline)".into(),
+            Some(R::WaitingForBackfill(id)) => return format!("(May delay #{id})"),
+            None => return "(Pending)".into(),
+            _ => {}
+        }
     }
-
-    // Compute the reason based on state
-    match job.state {
-        JobState::Hold => format!("({})", JobStateReason::JobHeldUser),
-        JobState::Queued => format!("({})", JobStateReason::WaitingForResources),
-        JobState::Cancelled => "-".to_string(),
-        _ => "-".to_string(),
+    match job.reason.as_deref() {
+        None | Some(R::CancelledByUser) => "-".into(),
+        Some(reason) => format!("({reason})"),
     }
 }
 
@@ -291,6 +297,9 @@ pub(super) fn format_job_cell(
             // For running jobs, show GPU IDs
             // For queued/held/cancelled jobs, show pending reason
             match job.state {
+                JobState::Running if job.alive == Some(false) && job.reason.is_some() => {
+                    get_job_reason_display(job)
+                }
                 JobState::Running => format_gpu_ids(job.gpu_ids.as_ref()),
                 JobState::Queued | JobState::Hold | JobState::Cancelled => {
                     get_job_reason_display(job)

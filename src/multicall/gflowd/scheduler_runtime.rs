@@ -6,10 +6,14 @@ mod off_hours;
 mod persistence;
 mod retry;
 mod serialization;
+#[cfg(target_os = "linux")]
+mod shared;
 #[cfg(test)]
 mod tests;
 
 pub use event_loop::run_event_driven;
+#[cfg(target_os = "linux")]
+pub(super) use shared::LeaseExecutor;
 
 use super::state_saver::StateSaverHandle;
 use anyhow::{bail, Context, Result};
@@ -17,6 +21,7 @@ use compact_str::CompactString;
 use gflow::config::GpuAdmissionConfig;
 use gflow::core::executor::{ExecutionResult, ExecutionStatus, Executor};
 use gflow::core::gpu::{GPUSlot, GpuUuid};
+use gflow::core::gpu_allocation::{GpuAllocationStrategy, GpuTopology};
 use gflow::core::info::IgnoredGpuProcess;
 use gflow::core::job::{GpuSharingMode, Job, JobSpec, JobState};
 use gflow::core::scheduler::{Scheduler, SchedulerBuilder};
@@ -59,6 +64,14 @@ pub struct SchedulerRuntime {
     nvml: Option<Nvml>,
     gpu_admission: Option<GpuAdmissionConfig>,
     retry_gpu_admission: bool,
+    deadlines_changed: Arc<tokio::sync::Notify>,
+    // Personal executors may still be draining a process group. A failed
+    // stop has no check and awaits an exit report or explicit intervention.
+    timing_out: HashMap<u32, Option<gflow::core::executor::ExitCheck>>,
+    #[cfg(target_os = "linux")]
+    lease_links: HashMap<u32, shared::LeaseLink>,
+    #[cfg(target_os = "linux")]
+    runners: HashMap<u32, shared::RunnerLink>,
     executor: Arc<dyn Executor>,
     dirty: bool,                           // Tracks if state has changed since last save
     state_saver: Option<StateSaverHandle>, // Handle for async background state persistence
@@ -79,20 +92,28 @@ pub struct SchedulerRuntime {
 }
 
 impl SchedulerRuntime {
+    fn init_nvml() -> Result<Nvml, nvml_wrapper::error::NvmlError> {
+        // Unit tests supply their own GPU slots and samples, including on reload.
+        if cfg!(test) {
+            return Err(nvml_wrapper::error::NvmlError::DriverNotLoaded);
+        }
+        Nvml::init()
+    }
+
     /// Create a new scheduler runtime with state loading and NVML initialization
     pub fn with_state_path(
         executor: Box<dyn Executor>,
         state_dir: PathBuf,
         allowed_gpu_indices: Option<Vec<u32>>,
-        gpu_allocation_strategy: gflow::core::gpu_allocation::GpuAllocationStrategy,
+        gpu_allocation_strategy: GpuAllocationStrategy,
         projects_config: gflow::config::ProjectsConfig,
         fair_share: gflow::config::FairShareConfig,
     ) -> anyhow::Result<Self> {
         // Try to initialize NVML, but continue without it if it fails
-        let (nvml, gpu_slots) = match Nvml::init() {
+        let (nvml, gpu_slots, gpu_topology) = match Self::init_nvml() {
             Ok(nvml) => {
-                let gpu_slots = Self::get_gpus(&nvml);
-                (Some(nvml), gpu_slots)
+                let (slots, topology) = gpu::discover_gpus(&nvml, gpu_allocation_strategy);
+                (Some(nvml), slots, topology)
             }
             Err(e) => {
                 tracing::warn!(
@@ -113,9 +134,9 @@ impl SchedulerRuntime {
                             reason: None,
                         },
                     );
-                    (None, slots)
+                    (None, slots, GpuTopology::default())
                 } else {
-                    (None, HashMap::new())
+                    (None, HashMap::new(), GpuTopology::default())
                 }
             }
         };
@@ -161,7 +182,7 @@ impl SchedulerRuntime {
 
         let state_file = state_dir.join("state.json");
         let journal_path = state_dir.join("state.journal.jsonl");
-        let scheduler = SchedulerBuilder::new()
+        let mut scheduler = SchedulerBuilder::new()
             .with_executor(executor_for_scheduler)
             .with_gpu_slots(gpu_slots)
             .with_state_path(state_file)
@@ -171,6 +192,7 @@ impl SchedulerRuntime {
             .with_unified_memory(unified_memory)
             .with_fair_share(fair_share.enabled, fair_share.half_life_secs as f64)
             .build();
+        scheduler.gpu_topology = gpu_topology;
 
         let mut runtime = Self {
             scheduler,
@@ -179,6 +201,12 @@ impl SchedulerRuntime {
             nvml,
             gpu_admission: None,
             retry_gpu_admission: false,
+            deadlines_changed: Arc::new(tokio::sync::Notify::new()),
+            timing_out: HashMap::new(),
+            #[cfg(target_os = "linux")]
+            lease_links: HashMap::new(),
+            #[cfg(target_os = "linux")]
+            runners: HashMap::new(),
             executor: executor_arc,
             dirty: false,
             state_saver: None,
@@ -209,6 +237,47 @@ impl SchedulerRuntime {
             .map(|window| OffHoursWindow::new(window, config.timezone.as_deref()))
             .transpose()?;
         Ok(())
+    }
+
+    pub fn is_shared(&self) -> bool {
+        self.executor.kind() == "lease"
+    }
+
+    pub(super) fn annotate_lease(&self, job: &mut Job) {
+        #[cfg(target_os = "linux")]
+        if self.is_shared() && !job.state.is_final() {
+            let detached = self.runner_missing(job.id);
+            if job.state == JobState::Running {
+                job.alive = Some(!detached);
+            }
+            if detached {
+                use gflow::core::job::{
+                    scheduling::{Decision, Scheduling},
+                    JobStateReason,
+                };
+                // A live connection is required only once a queued job is
+                // eligible. Do not hide explicit holds, start times or dependencies.
+                if job.state == JobState::Hold
+                    || matches!(
+                        job.reason.as_deref(),
+                        Some(
+                            JobStateReason::WaitingForStartTime
+                                | JobStateReason::WaitingForDependency
+                        )
+                    )
+                {
+                    return;
+                }
+                job.reason = Some(Box::new(JobStateReason::RunnerDetached));
+                // Keep the original placement for a running lease. A redacted
+                // queue row has no shared spec and gets no private evidence.
+                if job.state == JobState::Queued && job.shared.is_some() {
+                    job.scheduling = Some(Box::new(Scheduling::status(Decision::RunnerOffline)));
+                }
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = job;
     }
 
     pub fn state_writable(&self) -> bool {
@@ -310,6 +379,10 @@ impl SchedulerRuntime {
     pub fn set_allowed_gpu_indices(&mut self, indices: Option<Vec<u32>>) {
         self.scheduler.set_allowed_gpu_indices(indices);
         self.mark_dirty();
+    }
+
+    pub(super) fn set_backfill(&mut self, policy: gflow::config::BackfillConfig) {
+        self.scheduler.backfill = policy;
     }
 
     // ===== Quota methods =====
@@ -448,31 +521,6 @@ impl SchedulerRuntime {
     ) -> Vec<&gflow::core::reservation::GpuReservation> {
         self.scheduler
             .list_reservations(user_filter, status_filter, active_only)
-    }
-
-    fn get_gpus(nvml: &Nvml) -> HashMap<GpuUuid, GPUSlot> {
-        let mut gpu_slots = HashMap::new();
-        let device_count = nvml.device_count().unwrap_or(0);
-        for i in 0..device_count {
-            if let Ok(device) = nvml.device_by_index(i) {
-                if let Ok(uuid) = device.uuid() {
-                    let total_memory_mb = device
-                        .memory_info()
-                        .ok()
-                        .map(|mi| mi.total / (1024_u64 * 1024_u64));
-                    gpu_slots.insert(
-                        uuid,
-                        GPUSlot {
-                            available: true,
-                            index: i,
-                            total_memory_mb,
-                            reason: None,
-                        },
-                    );
-                }
-            }
-        }
-        gpu_slots
     }
 }
 
