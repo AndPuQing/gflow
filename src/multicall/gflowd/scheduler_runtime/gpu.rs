@@ -170,7 +170,8 @@ impl SchedulerRuntime {
 
     /// Snapshot the compute processes NVML reports on each managed GPU.
     ///
-    /// An empty observation leaves the cached slots as they are.
+    /// Always return a result for each discovered device. A failed lookup
+    /// must invalidate a previously idle sample, including in personal mode.
     pub(super) fn observe_gpu_processes(&self) -> Vec<GpuProcessObservation> {
         #[cfg(test)]
         if let Some(fake) = &self.fake_gpu_processes {
@@ -183,28 +184,22 @@ impl SchedulerRuntime {
         let Some(nvml) = &self.nvml else {
             return Vec::new();
         };
-        let Ok(device_count) = nvml.device_count() else {
-            tracing::warn!("Failed to query NVML device count during GPU refresh");
-            return Vec::new();
-        };
-
-        let mut observations = Vec::new();
-        for i in 0..device_count {
-            let Ok(device) = nvml.device_by_index(i) else {
-                tracing::warn!(gpu_index = i, "Failed to query NVML device by index");
-                continue;
-            };
-            let Ok(uuid) = device.uuid() else {
-                tracing::warn!(gpu_index = i, "Failed to query NVML device UUID");
-                continue;
-            };
-            let processes = device
-                .running_compute_processes()
-                .map(|processes| processes.into_iter().map(|proc| proc.pid).collect())
-                .map_err(|error| format!("{error:?}"));
-            observations.push((uuid, processes));
-        }
-        observations
+        self.scheduler
+            .gpu_slots()
+            .iter()
+            .map(|(uuid, slot)| {
+                let sample = || -> Result<Vec<u32>> {
+                    let device = nvml.device_by_index(slot.index)?;
+                    anyhow::ensure!(device.uuid()? == *uuid, "GPU identity changed");
+                    Ok(device
+                        .running_compute_processes()?
+                        .into_iter()
+                        .map(|proc| proc.pid)
+                        .collect())
+                };
+                (uuid.clone(), sample().map_err(|error| error.to_string()))
+            })
+            .collect()
     }
 
     /// Apply a GPU process sample to the current running jobs and report slot changes.
@@ -224,7 +219,7 @@ impl SchedulerRuntime {
                 .collect::<HashSet<_>>();
             for (uuid, slot) in self.scheduler.gpu_slots_mut() {
                 if !observed.contains(uuid) {
-                    if slot.available {
+                    if slot.available || slot.reason.is_none() {
                         changes.insert(slot.index, false);
                     }
                     slot.available = false;
@@ -274,6 +269,7 @@ impl SchedulerRuntime {
             };
 
             let was_available = slot.available;
+            let had_blocker = slot.reason.is_some();
             let occupied_by_exclusive = running_exclusive_gpu_indices.contains(&slot.index);
             let occupied_by_shared = running_shared_gpu_indices.contains(&slot.index);
             let slot_index = slot.index;
@@ -337,19 +333,19 @@ impl SchedulerRuntime {
                         error = %error,
                         "Failed to inspect running GPU processes; keeping scheduler conservative"
                     );
-                    slot.available = occupied_by_shared && !shared;
-                    slot.reason = if occupied_by_exclusive || occupied_by_shared {
-                        None
-                    } else {
-                        Some("nvml_query_failed".to_string())
-                    };
+                    slot.available = false;
+                    slot.reason = Some("nvml_query_failed".to_string());
                 }
             }
 
             if let Some(reason) = admission_failures.get(&slot.index) {
                 block_gpu_admission(slot, reason);
             }
-            if slot.available != was_available {
+            // An exclusive job can keep a slot unavailable throughout an
+            // NVML failure. Its eligibility for backfill still changes.
+            if slot.available != was_available
+                || (!slot.available && had_blocker != slot.reason.is_some())
+            {
                 changes.insert(slot_index, slot.available);
             }
         }

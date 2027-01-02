@@ -87,6 +87,8 @@ pub enum JobStateReason {
     WaitingForOffHours,
     #[serde(alias = "WaiterDetached")]
     RunnerDetached,
+    /// Starting this job now could delay the indicated higher-ranked job.
+    WaitingForBackfill(u32),
 }
 
 impl fmt::Display for JobStateReason {
@@ -105,6 +107,7 @@ impl fmt::Display for JobStateReason {
                 write!(f, "DependencyFailed:{}", job_id)
             }
             JobStateReason::RunnerDetached => write!(f, "Detached"),
+            JobStateReason::WaitingForBackfill(id) => write!(f, "Backfill:{id}"),
             JobStateReason::SystemError(msg) => write!(f, "SystemError:{}", msg),
         }
     }

@@ -65,6 +65,9 @@ pub struct SchedulerRuntime {
     gpu_admission: Option<GpuAdmissionConfig>,
     retry_gpu_admission: bool,
     deadlines_changed: Arc<tokio::sync::Notify>,
+    // Personal executors may still be draining a process group. A failed
+    // stop has no check and awaits an exit report or explicit intervention.
+    timing_out: HashMap<u32, Option<gflow::core::executor::ExitCheck>>,
     #[cfg(target_os = "linux")]
     lease_links: HashMap<u32, shared::LeaseLink>,
     #[cfg(target_os = "linux")]
@@ -199,6 +202,7 @@ impl SchedulerRuntime {
             gpu_admission: None,
             retry_gpu_admission: false,
             deadlines_changed: Arc::new(tokio::sync::Notify::new()),
+            timing_out: HashMap::new(),
             #[cfg(target_os = "linux")]
             lease_links: HashMap::new(),
             #[cfg(target_os = "linux")]
@@ -353,6 +357,10 @@ impl SchedulerRuntime {
     pub fn set_allowed_gpu_indices(&mut self, indices: Option<Vec<u32>>) {
         self.scheduler.set_allowed_gpu_indices(indices);
         self.mark_dirty();
+    }
+
+    pub(super) fn set_backfill(&mut self, policy: gflow::config::BackfillConfig) {
+        self.scheduler.backfill = policy;
     }
 
     // ===== Quota methods =====

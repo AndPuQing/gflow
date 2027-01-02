@@ -1,4 +1,47 @@
+use super::backfill::Occupancy;
 use super::*;
+use crate::core::reservation::GpuSpec;
+
+/// A job occupies the same physical devices for its entire half-open interval.
+/// An unknown end (including a time overflow) cannot prove a gap is safe.
+#[derive(Clone, Copy)]
+pub(super) struct RunWindow {
+    start: SystemTime,
+    end: Option<SystemTime>,
+}
+
+impl RunWindow {
+    pub(super) fn new(start: SystemTime, limit: Option<Duration>) -> Self {
+        Self {
+            start,
+            end: limit.and_then(|d| start.checked_add(d)),
+        }
+    }
+
+    /// A point check for the current admission rules, before forecasting.
+    pub(super) fn at(start: SystemTime) -> Self {
+        Self {
+            start,
+            end: Some(start),
+        }
+    }
+
+    pub(super) fn projected(
+        now: SystemTime,
+        by: Option<SystemTime>,
+        limit: Option<Duration>,
+    ) -> Self {
+        Self::new(by.unwrap_or(now).max(now), by.and(limit))
+    }
+
+    fn overlaps(self, r: &GpuReservation) -> bool {
+        matches!(
+            r.status,
+            ReservationStatus::Pending | ReservationStatus::Active
+        ) && (r.is_active(self.start)
+            || (r.start_time > self.start && self.end.is_none_or(|end| r.start_time < end)))
+    }
+}
 
 impl Scheduler {
     pub fn create_reservation(
@@ -46,7 +89,10 @@ impl Scheduler {
         }
 
         // Check for conflicts using pure functions
-        let end_time = start_time + duration;
+        anyhow::ensure!(!duration.is_zero(), "Reservation duration must be positive");
+        let end_time = start_time
+            .checked_add(duration)
+            .ok_or_else(|| anyhow::anyhow!("Reservation end time is out of range"))?;
         let state = conflict::collect_reservation_state(&self.reservations, start_time, end_time);
         conflict::check_reservation_conflict(&gpu_spec, &state, total_gpus)?;
 
@@ -172,128 +218,132 @@ impl Scheduler {
             .collect()
     }
 
-    /// Check if a job respects active reservations
-    /// Returns true if the job can proceed, false if it should be blocked
-    pub(super) fn check_job_respects_reservations(
+    /// Apply identical booking rules to an immediate launch and to the
+    /// projected start of the protected job. A proposed long loan may also
+    /// be included when checking the latter, before it owns any devices.
+    pub(super) fn retain_reservable(
         &self,
-        job_user: &str,
-        job_gpu_count: u32,
-        available_gpus: &[u32],
-    ) -> bool {
-        use crate::core::reservation::GpuSpec;
-        use std::collections::HashSet;
-
-        let active_reservations = self.get_active_reservations();
-
-        if active_reservations.is_empty() {
-            return true; // No active reservations, job can proceed
+        id: u32,
+        window: RunWindow,
+        used: &Occupancy,
+        candidates: &mut Vec<u32>,
+        loan: Option<(u32, &[u32])>,
+    ) {
+        if self.reservations.is_empty() || candidates.is_empty() {
+            return;
         }
-
-        let total_gpus = self.gpu_slots_count() as u32;
-
-        // Collect reserved GPU indices by other users
-        let mut blocked_indices = HashSet::new();
-        let mut user_reserved_count = 0u32;
-        let mut user_reserved_indices = Vec::new();
-        let mut other_count_reserved = 0u32;
-
-        for reservation in &active_reservations {
-            if reservation.user == job_user {
-                // This user's reservations
-                match &reservation.gpu_spec {
-                    GpuSpec::Indices(indices) => {
-                        user_reserved_indices.extend(indices.iter().copied());
-                    }
-                    GpuSpec::Count(count) => {
-                        user_reserved_count += count;
-                    }
-                }
-            } else {
-                // Other users' reservations
-                match &reservation.gpu_spec {
-                    GpuSpec::Indices(indices) => {
-                        // Block specific GPU indices reserved by others
-                        blocked_indices.extend(indices.iter().copied());
-                    }
-                    GpuSpec::Count(count) => {
-                        // Other users' count-based reservations
-                        other_count_reserved += count;
-                    }
-                }
-            }
-        }
-
-        // If user has index-based reservation, they can use those specific GPUs
-        if !user_reserved_indices.is_empty() {
-            return job_gpu_count <= user_reserved_indices.len() as u32;
-        }
-
-        // If user has count-based reservation, they can use unreserved GPUs
-        if user_reserved_count > 0 {
-            return job_gpu_count <= user_reserved_count;
-        }
-
-        // User has no reservation - can only use GPUs not blocked by index-based reservations
-        // and not needed by other count-based reservations
-        let available_for_unreserved = total_gpus
-            .saturating_sub(blocked_indices.len() as u32)
-            .saturating_sub(other_count_reserved);
-
-        // Check that job doesn't exceed available unreserved GPUs
-        // and that there are enough physically available GPUs
-        let usable_gpus: Vec<u32> = available_gpus
+        let (spec, rt) = self.get_job_parts(id).expect("queued job");
+        let user = spec.submitted_by.as_str();
+        let bookings: Vec<_> = self
+            .reservations
             .iter()
-            .filter(|&&gpu| !blocked_indices.contains(&gpu))
-            .copied()
+            .filter(|r| window.overlaps(r))
             .collect();
-
-        job_gpu_count <= available_for_unreserved && job_gpu_count <= usable_gpus.len() as u32
-    }
-
-    /// Filter available GPUs to only include those usable by the given user
-    /// considering active reservations
-    pub(super) fn filter_usable_gpus(&self, job_user: &str, available_gpus: &[u32]) -> Vec<u32> {
-        use crate::core::reservation::GpuSpec;
-        use std::collections::HashSet;
-
-        let active_reservations = self.get_active_reservations();
-
-        if active_reservations.is_empty() {
-            return available_gpus.to_vec();
-        }
-
-        // Collect reserved GPU indices and user's reservations
-        let mut blocked_indices = HashSet::new();
-        let mut user_reserved_indices = Vec::new();
-
-        for reservation in &active_reservations {
-            if reservation.user == job_user {
-                // This user's index-based reservations
-                if let GpuSpec::Indices(indices) = &reservation.gpu_spec {
-                    user_reserved_indices.extend(indices.iter().copied());
+        let mut own_indices = HashSet::new();
+        let mut own_count = 0;
+        let mut check_counts = false;
+        for r in &bookings {
+            if r.user == user {
+                // Preserve the existing owner's limits at job start. Their
+                // own later booking does not prevent them from starting now.
+                if r.is_active(window.start) {
+                    match &r.gpu_spec {
+                        GpuSpec::Indices(ids) => own_indices.extend(ids.iter().copied()),
+                        GpuSpec::Count(n) => own_count += n,
+                    }
                 }
             } else {
-                // Other users' index-based reservations block these GPUs
-                if let GpuSpec::Indices(indices) = &reservation.gpu_spec {
-                    blocked_indices.extend(indices.iter().copied());
+                match &r.gpu_spec {
+                    GpuSpec::Indices(ids) => candidates.retain(|gpu| !ids.contains(gpu)),
+                    GpuSpec::Count(_) => check_counts = true,
                 }
             }
         }
-
-        // If user has index-based reservation, prioritize those GPUs
-        if !user_reserved_indices.is_empty() {
-            return user_reserved_indices
-                .into_iter()
-                .filter(|gpu| available_gpus.contains(gpu))
-                .collect();
+        if !own_indices.is_empty() {
+            candidates.retain(|gpu| own_indices.contains(gpu));
+        } else if own_count > 0 && rt.gpus > own_count {
+            candidates.clear();
+        }
+        if !check_counts || candidates.len() < rt.gpus as usize {
+            return;
         }
 
-        // Otherwise, use any GPU not blocked by others
-        available_gpus
-            .iter()
-            .filter(|&&gpu| !blocked_indices.contains(&gpu))
-            .copied()
-            .collect()
+        // Reservations are ordered by start. Capacity can tighten only at
+        // the job start or a booking start. Disjoint bookings never add up.
+        let loan = loan.map(|(extra, ids)| {
+            let (owner, job) = self.get_job_parts(extra).expect("proposed loan");
+            (
+                &owner.submitted_by,
+                ids,
+                RunWindow::new(SystemTime::now(), job.time_limit).end,
+            )
+        });
+        let mut active: Vec<&GpuReservation> = Vec::new();
+        for r in bookings {
+            let at = window.start.max(r.start_time);
+            active.retain(|other| other.end_time() > at);
+            active.push(r);
+            let mut demand = HashMap::<&str, u32>::new();
+            let mut fixed = HashSet::new();
+            for other in &active {
+                match &other.gpu_spec {
+                    GpuSpec::Indices(ids) => fixed.extend(ids.iter().copied()),
+                    GpuSpec::Count(n) if other.user != user => {
+                        *demand.entry(&other.user).or_default() += n;
+                    }
+                    _ => {}
+                }
+            }
+            if demand.is_empty() {
+                continue;
+            }
+            let mut free: HashSet<_> = used
+                .eligible_indices(self)
+                .filter(|gpu| !fixed.contains(gpu))
+                .collect();
+            // A device already used by a booking owner satisfies one unit
+            // of that owner's demand. Shared occupants count only once.
+            let mut charge = |owner: &str, ids: &[u32]| {
+                for gpu in ids {
+                    if free.remove(gpu) {
+                        if let Some(n) = demand.get_mut(owner).filter(|n| **n > 0) {
+                            *n -= 1;
+                            candidates.retain(|other| other != gpu);
+                        }
+                    }
+                }
+            };
+            for running in used.occupants_at(at) {
+                let (owner, job) = self.get_job_parts(running).expect("running job");
+                charge(
+                    &owner.submitted_by,
+                    job.gpu_ids.as_deref().unwrap_or_default(),
+                );
+            }
+            if let Some((owner, ids, end)) = loan {
+                if end.is_none_or(|end| end > at) {
+                    charge(owner, ids);
+                }
+            }
+            let needed = demand.values().copied().sum::<u32>() as usize;
+            let mut spare = free.len().saturating_sub(needed);
+            if spare < rt.gpus as usize {
+                // Sharing an already occupied GPU spends no extra card.
+                candidates.retain(|gpu| {
+                    if !free.contains(gpu) {
+                        return true;
+                    }
+                    if spare == 0 {
+                        return false;
+                    }
+                    spare -= 1;
+                    true
+                });
+                if candidates.len() < rt.gpus as usize {
+                    return;
+                }
+            }
+        }
     }
 
     /// Reorder candidate GPU indices according to configured allocation strategy.

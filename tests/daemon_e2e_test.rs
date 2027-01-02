@@ -236,6 +236,7 @@ impl TestSandbox {
                 gpu_poll_interval_secs: 10,
                 gpu_admission: None,
                 fair_share: Default::default(),
+                backfill: Default::default(),
                 off_hours: None,
             },
             ..Default::default()

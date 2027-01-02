@@ -191,6 +191,11 @@ impl Default for JobRuntime {
 }
 
 impl JobRuntime {
+    /// Common time limit for timeout enforcement and backfill estimates.
+    pub(crate) fn deadline(&self) -> Option<SystemTime> {
+        self.started_at?.checked_add(self.time_limit?)
+    }
+
     pub(crate) fn runtime(&self) -> Option<Duration> {
         job_runtime(self.started_at, self.finished_at, self.state)
     }

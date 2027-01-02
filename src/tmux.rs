@@ -222,38 +222,35 @@ pub fn send_ctrl_c(name: &str) -> anyhow::Result<()> {
 /// background commands with SIGINT ignored, so C-c alone does not stop them.
 /// Returns `None` when the pane shell itself is in the foreground (no job command runs).
 pub fn foreground_job_pgid(name: &str) -> Option<i32> {
+    try_foreground_job_pgid(name).ok().flatten()
+}
+
+/// Timeouts must distinguish an idle pane from a failed process lookup.
+pub(crate) fn try_foreground_job_pgid(name: &str) -> anyhow::Result<Option<i32>> {
     let target = exact_pane_target(name);
     let output = std::process::Command::new("tmux")
         .args(["display-message", "-p", "-t", &target, "#{pane_pid}"])
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    let pane_pid: i32 = String::from_utf8_lossy(&output.stdout)
-        .trim()
-        .parse()
-        .ok()?;
+        .output()?;
+    anyhow::ensure!(output.status.success(), "Cannot query tmux pane for {name}");
+    let pane_pid: i32 = std::str::from_utf8(&output.stdout)?.trim().parse()?;
 
     // tpgid is the foreground process group of the process's terminal (Linux and macOS ps).
     let output = std::process::Command::new("ps")
         .args(["-o", "tpgid=", "-p", &pane_pid.to_string()])
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    let pgid: i32 = String::from_utf8_lossy(&output.stdout)
-        .trim()
-        .parse()
-        .ok()?;
+        .output()?;
+    anyhow::ensure!(
+        output.status.success(),
+        "Cannot query foreground group for {name}"
+    );
+    let pgid: i32 = std::str::from_utf8(&output.stdout)?.trim().parse()?;
 
     // Never give the pane shell's group or our own group.
     let own_pgid = unsafe { libc::getpgrp() };
-    if pgid <= 1 || pgid == pane_pid || pgid == own_pgid {
-        return None;
-    }
-    Some(pgid)
+    anyhow::ensure!(
+        pgid > 1 && pgid != own_pgid,
+        "Invalid foreground group for {name}"
+    );
+    Ok((pgid != pane_pid).then_some(pgid))
 }
 
 /// Disable pipe-pane for a session (standalone function)
@@ -628,6 +625,7 @@ mod tests {
             "the prefix sibling was reported as '{base}'"
         );
         assert!(foreground_job_pgid(&base).is_none());
+        assert!(try_foreground_job_pgid(&base).is_err());
         assert!(
             kill_session(&base).is_err(),
             "kill-session addressed the prefix sibling"

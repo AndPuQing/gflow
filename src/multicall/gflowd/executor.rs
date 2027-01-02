@@ -1,5 +1,5 @@
 use anyhow::{Context, Result};
-use gflow::core::executor::{ExecutionResult, ExecutionStatus, Executor};
+use gflow::core::executor::{ExecutionResult, ExecutionStatus, Executor, ExitCheck};
 use gflow::core::job::{Job, JobState};
 use gflow::utils::substitute_parameters;
 use serde::{Deserialize, Serialize};
@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+use tokio::sync::Notify;
 
 /// How long to wait for a SIGTERM'd process group to exit before escalating
 /// to SIGKILL.
@@ -74,7 +75,7 @@ impl ProcessExecutor {
 
     fn group_is_alive(pgid: i32) -> bool {
         let rc = unsafe { libc::kill(-pgid, 0) };
-        rc == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+        rc == 0 || std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
     }
 
     fn process_start_time(pid: i32) -> Option<u64> {
@@ -508,7 +509,16 @@ impl Executor for ProcessExecutor {
             .collect()
     }
 
-    fn terminate(&self, job_id: u32, _run_name: Option<&str>) -> Result<()> {
+    fn terminate(&self, job_id: u32, run_name: Option<&str>) -> Result<()> {
+        self.terminate_tracked(job_id, run_name, None).map(drop)
+    }
+
+    fn terminate_tracked(
+        &self,
+        job_id: u32,
+        _run_name: Option<&str>,
+        wake: Option<Arc<Notify>>,
+    ) -> Result<Option<ExitCheck>> {
         let metadata = Self::metadata(job_id).ok();
         let (pid, pgid) = metadata
             .as_ref()
@@ -521,12 +531,15 @@ impl Executor for ProcessExecutor {
                     .map(|process| (process.pid, process.pid))
             })
             .unwrap_or((0, 0));
-        if pid == 0 || pgid == 0 {
-            return Ok(());
+        if pid <= 1 || pgid <= 1 {
+            anyhow::ensure!(wake.is_none(), "No process identity for job {job_id}");
+            return Ok(None);
         }
         if let Some(metadata) = metadata.as_ref() {
             if !Self::process_identity_matches(metadata) {
-                return Ok(());
+                // A group leader can exit before its workers. Do not signal
+                // an unverified identity, or release its resources early.
+                return Ok(group_exit_check(pgid, &wake));
             }
         }
 
@@ -535,26 +548,13 @@ impl Executor for ProcessExecutor {
         let rc = unsafe { libc::kill(-pgid, libc::SIGTERM) };
         if rc != 0 {
             let err = std::io::Error::last_os_error();
-            if matches!(err.raw_os_error(), Some(libc::ESRCH) | Some(libc::EPERM)) {
-                return Ok(());
+            if err.raw_os_error() == Some(libc::ESRCH) {
+                return Ok(None);
             }
             return Err(err.into());
         }
 
-        std::thread::spawn(move || {
-            let deadline = Instant::now() + TERMINATE_GRACE;
-            while Instant::now() < deadline {
-                if !Self::group_is_alive(pgid) {
-                    return;
-                }
-                std::thread::sleep(Duration::from_millis(100));
-            }
-            tracing::warn!(pid, pgid, "Process group ignored SIGTERM, sending SIGKILL");
-            unsafe {
-                libc::kill(-pgid, libc::SIGKILL);
-            }
-        });
-        Ok(())
+        Ok(escalate_group(pgid, &[libc::SIGKILL], wake))
     }
 
     fn is_running(&self, job_id: u32, run_name: Option<&str>) -> bool {
@@ -623,29 +623,42 @@ impl Executor for ProcessExecutor {
     }
 }
 
-/// Stop what is left of a tmux job's process group after C-c, in the background
-/// (never blocks the scheduler). The job gets `TERMINATE_GRACE` to exit on SIGINT.
-/// Then the group gets SIGTERM, and SIGKILL after one more `TERMINATE_GRACE`.
-fn stop_group_after_ctrl_c(pgid: i32) {
+fn group_exit_check(pgid: i32, wake: &Option<Arc<Notify>>) -> Option<ExitCheck> {
+    wake.as_ref()
+        .map(|_| Box::new(move || !ProcessExecutor::group_is_alive(pgid)) as ExitCheck)
+}
+
+/// Reuse the cancellation worker for timeouts. A tmux job starts with
+/// C-c, a process job with SIGTERM. Neither signal proves the group exited.
+fn escalate_group(
+    pgid: i32,
+    signals: &'static [i32],
+    wake: Option<Arc<Notify>>,
+) -> Option<ExitCheck> {
+    let check = group_exit_check(pgid, &wake);
     std::thread::spawn(move || {
-        for signal in [libc::SIGTERM, libc::SIGKILL] {
+        'escalate: for &signal in signals {
             let deadline = Instant::now() + TERMINATE_GRACE;
             while Instant::now() < deadline {
                 if !ProcessExecutor::group_is_alive(pgid) {
-                    return;
+                    break 'escalate;
                 }
                 std::thread::sleep(Duration::from_millis(100));
             }
             tracing::warn!(
                 pgid,
                 signal,
-                "tmux job process group still alive after cancel, sending signal"
+                "Job process group still alive after stop request, sending signal"
             );
             unsafe {
                 libc::kill(-pgid, signal);
             }
         }
+        if let Some(wake) = wake {
+            wake.notify_one();
+        }
     });
+    check
 }
 
 /// Legacy tmux-based executor: creates a detached tmux session per job and
@@ -729,17 +742,33 @@ impl Executor for TmuxExecutor {
         Ok(())
     }
 
-    fn terminate(&self, _job_id: u32, run_name: Option<&str>) -> Result<()> {
+    fn terminate(&self, job_id: u32, run_name: Option<&str>) -> Result<()> {
+        self.terminate_tracked(job_id, run_name, None).map(drop)
+    }
+
+    fn terminate_tracked(
+        &self,
+        _job_id: u32,
+        run_name: Option<&str>,
+        wake: Option<Arc<Notify>>,
+    ) -> Result<Option<ExitCheck>> {
         if let Some(name) = run_name {
             // Read the job's process group before C-c: the group leader can exit on SIGINT,
             // while background children that ignore SIGINT stay in the group.
-            let job_pgid = gflow::tmux::foreground_job_pgid(name);
+            let job_pgid = gflow::tmux::try_foreground_job_pgid(name);
             gflow::tmux::send_ctrl_c(name)?;
+            let job_pgid = if wake.is_some() {
+                job_pgid?
+            } else {
+                job_pgid.ok().flatten()
+            };
             if let Some(pgid) = job_pgid {
-                stop_group_after_ctrl_c(pgid);
+                return Ok(escalate_group(pgid, &[libc::SIGTERM, libc::SIGKILL], wake));
             }
+        } else {
+            anyhow::ensure!(wake.is_none(), "Missing tmux session name");
         }
-        Ok(())
+        Ok(None)
     }
 
     fn is_running(&self, _job_id: u32, run_name: Option<&str>) -> bool {
@@ -1225,7 +1254,11 @@ mod tests {
             }
             assert!(executor.is_running(9002, None));
 
-            executor.terminate(9002, None).unwrap();
+            let exited = executor
+                .terminate_tracked(9002, None, Some(Arc::new(Notify::new())))
+                .unwrap()
+                .unwrap();
+            assert!(!exited(), "SIGTERM alone does not confirm exit");
 
             let deadline = std::time::Instant::now() + Duration::from_secs(15);
             while std::time::Instant::now() < deadline {

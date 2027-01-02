@@ -114,6 +114,39 @@ impl SchedulerRuntime {
         rx
     }
 
+    fn has_backfill_candidate(&self) -> bool {
+        self.scheduler.backfill.enabled
+            && self
+                .job_ids_by_state(JobState::Queued)
+                .unwrap_or_default()
+                .iter()
+                .any(|&id| {
+                    self.scheduler
+                        .get_job_runtime(id)
+                        .is_some_and(|rt| rt.gpus >= 2)
+                })
+    }
+
+    pub(in crate::multicall::gflowd) fn runner_disconnected(&self, uid: u32, events: &EventBus) {
+        // A displaced connection must not undo a new runner's protection.
+        if self
+            .runners
+            .get(&uid)
+            .is_some_and(|link| link.wake.is_closed())
+            && self.has_backfill_candidate()
+            && [JobState::Queued, JobState::Running]
+                .into_iter()
+                .any(|state| {
+                    self.job_ids_by_state(state)
+                        .unwrap_or_default()
+                        .iter()
+                        .any(|&id| self.owned_by(id, uid))
+                })
+        {
+            events.publish(SchedulerEvent::ScheduleRequested);
+        }
+    }
+
     pub(super) fn request_stop(&mut self, id: u32, phase: AttemptPhase) -> bool {
         let Some((spec, rt)) = self.scheduler.get_job_parts_mut(id) else {
             return false;
@@ -308,6 +341,7 @@ impl SchedulerRuntime {
     ) -> Result<bool> {
         let mut exited = false;
         let mut schedulable = false;
+        let mut new_gpu_lease = false;
         for LeaseReport { id, token, report } in reports {
             exited |= matches!(report, Report::Exited(_));
             let (spec, rt) = self
@@ -334,9 +368,10 @@ impl SchedulerRuntime {
                     let link = self.lease_links.entry(id).or_default();
                     // A recovered or newly confirmed sharing grant may allow
                     // other work on this card. Ordinary heartbeats do not.
-                    schedulable |= rt.gpu_sharing_mode == GpuSharingMode::Shared
-                        && rt.gpus > 0
-                        && (!link.confirmed || link.seen.elapsed() > GRACE);
+                    if rt.gpus > 0 && (!link.confirmed || link.seen.elapsed() > GRACE) {
+                        schedulable |= rt.gpu_sharing_mode == GpuSharingMode::Shared;
+                        new_gpu_lease = true;
+                    }
                     link.seen = Instant::now();
                     link.confirmed = true;
                     if !attempt.acknowledged {
@@ -354,7 +389,7 @@ impl SchedulerRuntime {
             schedulable |= link.seen.elapsed() > GRACE;
             link.seen = Instant::now();
         }
-        if schedulable {
+        if schedulable || (new_gpu_lease && self.has_backfill_candidate()) {
             events.publish(SchedulerEvent::ScheduleRequested);
         }
         Ok(exited)
@@ -423,12 +458,32 @@ pub(super) async fn dispatch(state: &SharedState, events: &EventBus) {
     let off_hours = rt.off_hours.and_then(|w| w.remaining(SystemTime::now()));
     let runtime = &mut *rt;
     let runners = &runtime.runners;
-    let jobs = runtime.scheduler.prepare_ready_jobs(off_hours, |spec| {
-        spec.shared
-            .as_ref()
-            .and_then(|s| runners.get(&s.owner_uid))
-            .is_some_and(|link| !link.wake.is_closed() && link.seen.elapsed() <= GRACE)
-    });
+    let leases = &runtime.lease_links;
+    let jobs = runtime
+        .scheduler
+        .prepare_ready_jobs(off_hours, |spec, job| {
+            let Some(shared) = &spec.shared else {
+                return false;
+            };
+            let online = runners
+                .get(&shared.owner_uid)
+                .is_some_and(|link| !link.wake.is_closed() && link.seen.elapsed() <= GRACE);
+            // A disconnected or stale grant still occupies the GPU but cannot
+            // promise capacity for backfill. Only the runner can settle it.
+            online
+                && (job.state == JobState::Queued
+                    || (shared
+                        .attempt
+                        .as_ref()
+                        // TimingOut still holds its lease. Keep the expired
+                        // deadline so no new loan fits during graceful shutdown.
+                        .is_some_and(|a| {
+                            matches!(a.phase, AttemptPhase::Running | AttemptPhase::TimingOut)
+                        })
+                        && leases
+                            .get(&job.id)
+                            .is_some_and(|lease| lease.confirmed && lease.seen.elapsed() <= GRACE)))
+        });
     if jobs.is_empty() {
         return;
     }
@@ -574,6 +629,164 @@ mod tests {
             rt.work(1001).unwrap().assignments[0].2,
             Action::Cancel { .. }
         ));
+    }
+
+    #[tokio::test]
+    async fn backfill_reacts_to_lease_confirmation_and_real_disconnects_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = runtime(dir.path(), 0);
+        let running = grant(&state).await;
+        let pending = submit(&state).await;
+        let mut rt = state.write().await;
+        rt.scheduler.get_job_runtime_mut(pending.id).unwrap().gpus = 2;
+        let events = EventBus::new(8);
+        let old = rt.attach_runner(1001, &events);
+        let current = rt.attach_runner(1001, &events);
+        let mut listener = events.subscribe();
+        drop(old);
+        rt.runner_disconnected(1001, &events);
+        assert!(listener.is_empty());
+        rt.apply_reports(1001, vec![running], &events)
+            .await
+            .unwrap();
+        assert!(matches!(
+            listener.try_recv().unwrap().event,
+            SchedulerEvent::ScheduleRequested
+        ));
+        rt.apply_reports(1001, vec![running], &events)
+            .await
+            .unwrap();
+        assert!(listener.is_empty());
+        drop(current);
+        rt.runner_disconnected(1001, &events);
+        assert!(matches!(
+            listener.try_recv().unwrap().event,
+            SchedulerEvent::ScheduleRequested
+        ));
+        assert_eq!(rt.get_job(running.id).unwrap().state, JobState::Running);
+    }
+
+    /// Prepare two online owners and two cards. Alice holds one while
+    /// Bob waits for both. Use the real dispatch and lease state machine.
+    async fn backfill_queue(
+        state: &SharedState,
+    ) -> (LeaseReport, u32, mpsc::Receiver<()>, mpsc::Receiver<()>) {
+        let running = grant(state).await;
+        let alice = poll(state, vec![running]).await;
+        let pending = submit(state).await;
+        let mut rt = state.write().await;
+        rt.scheduler.gpu_slots_mut().insert(
+            "GPU-second".into(),
+            GPUSlot {
+                index: 1,
+                available: true,
+                total_memory_mb: Some(8192),
+                reason: None,
+            },
+        );
+        rt.fake_gpu_processes
+            .as_mut()
+            .unwrap()
+            .insert("GPU-second".into(), vec![]);
+        rt.scheduler
+            .get_job_runtime_mut(running.id)
+            .unwrap()
+            .time_limit = Some(Duration::from_secs(1200));
+        let (spec, job) = rt.scheduler.get_job_parts_mut(pending.id).unwrap();
+        spec.shared.as_mut().unwrap().owner_uid = 1002;
+        spec.submitted_by = "bob".into();
+        job.gpus = 2;
+        job.priority = 90;
+        rt.scheduler.rebuild_user_jobs_index();
+        let bob = rt.attach_runner(1002, &EventBus::new(8));
+        (running, pending.id, alice, bob)
+    }
+
+    #[tokio::test]
+    async fn backfill_drops_protection_when_the_head_runner_disconnects() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = runtime(dir.path(), 0);
+        let (running, head, _alice, bob) = backfill_queue(&state).await;
+        let next = submit(&state).await;
+        let events = EventBus::new(8);
+        dispatch(&state, &events).await;
+        assert_eq!(
+            state.read().await.get_job(next.id).unwrap().state,
+            JobState::Queued
+        );
+        drop(bob);
+        state.read().await.runner_disconnected(1002, &events);
+        dispatch(&state, &events).await;
+        let rt = state.read().await;
+        assert_eq!(rt.get_job(next.id).unwrap().state, JobState::Running);
+        assert_eq!(rt.get_job(head).unwrap().state, JobState::Queued);
+        assert_eq!(rt.get_job(running.id).unwrap().state, JobState::Running);
+    }
+
+    #[tokio::test]
+    async fn backfill_ignores_a_managed_gpu_when_nvml_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = runtime(dir.path(), 0);
+        let (running, head, _alice, _bob) = backfill_queue(&state).await;
+        let next = submit(&state).await;
+        let mut rt = state.write().await;
+        rt.apply_gpu_observations(
+            &[
+                ("GPU-test".into(), Err("lost device".into())),
+                ("GPU-second".into(), Ok(vec![])),
+            ],
+            &HashMap::new(),
+        );
+        let jobs = rt.scheduler.prepare_jobs_for_execution();
+        assert_eq!(jobs.iter().map(|j| j.id).collect::<Vec<_>>(), [next.id]);
+        assert_eq!(jobs[0].gpu_ids.as_deref(), Some(&[1][..]));
+        assert_eq!(rt.get_job(head).unwrap().state, JobState::Queued);
+        assert_eq!(rt.get_job(running.id).unwrap().state, JobState::Running);
+    }
+
+    #[tokio::test]
+    async fn backfill_timing_out_keeps_the_head_until_the_runner_exits() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = runtime(dir.path(), 0);
+        let (running, head, _alice, _bob) = backfill_queue(&state).await;
+        let next = submit(&state).await;
+        {
+            let mut rt = state.write().await;
+            rt.scheduler
+                .get_job_runtime_mut(running.id)
+                .unwrap()
+                .started_at = Some(SystemTime::now() - Duration::from_secs(1205));
+            rt.scheduler
+                .get_job_runtime_mut(next.id)
+                .unwrap()
+                .time_limit = Some(Duration::from_secs(1));
+            rt.scheduler.refresh_job_readiness(next.id);
+            assert!(rt.request_stop(running.id, AttemptPhase::TimingOut));
+        }
+        let events = EventBus::new(8);
+        dispatch(&state, &events).await;
+        {
+            let mut rt = state.write().await;
+            assert_eq!(
+                rt.get_job(next.id).unwrap().reason.as_deref(),
+                Some(&gflow::core::job::JobStateReason::WaitingForBackfill(head))
+            );
+            assert_eq!(rt.get_job(running.id).unwrap().state, JobState::Running);
+            rt.apply_reports(
+                1001,
+                vec![LeaseReport {
+                    report: Report::Exited(None),
+                    ..running
+                }],
+                &events,
+            )
+            .await
+            .unwrap();
+        }
+        dispatch(&state, &events).await;
+        let rt = state.read().await;
+        assert_eq!(rt.get_job(running.id).unwrap().state, JobState::Timeout);
+        assert_eq!(rt.get_job(head).unwrap().state, JobState::Running);
     }
 
     #[tokio::test]

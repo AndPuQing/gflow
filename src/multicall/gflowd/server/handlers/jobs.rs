@@ -825,6 +825,10 @@ pub(in crate::multicall::gflowd::server) async fn hold_job(
     }; // Lock released here
 
     if success {
+        // A held job no longer needs the resources protected for backfill.
+        server_state
+            .event_bus
+            .publish(SchedulerEvent::ScheduleRequested);
         (StatusCode::OK, Json(())).into_response()
     } else {
         (StatusCode::NOT_FOUND, Json(())).into_response()

@@ -219,6 +219,9 @@ fn format_job_reason(reason: &JobStateReason) -> Cow<'_, str> {
             format!("Dependency job {job_id} failed").into()
         }
         JobStateReason::RunnerDetached => "Local runner disconnected".into(),
+        JobStateReason::WaitingForBackfill(id) => {
+            format!("Waiting to avoid delaying multi-GPU job {id}").into()
+        }
         JobStateReason::SystemError(message) => format!("System error ({message})").into(),
     }
 }

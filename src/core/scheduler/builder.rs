@@ -90,6 +90,7 @@ impl SchedulerBuilder {
             executor: self.executor,
             gpu_slots: self.gpu_slots,
             gpu_topology: GpuTopology::default(),
+            backfill: Default::default(),
             total_memory_mb: self.total_memory_mb,
             available_memory_mb: self.total_memory_mb,
             state_path: self.state_path,

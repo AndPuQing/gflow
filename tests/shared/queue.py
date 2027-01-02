@@ -380,6 +380,41 @@ assert all(child.wait() == 0 for child in children)
     assert topology.read_bytes() == probes, "explicit sequential strategy probed topology"
     print("PASS explicit sequential allocation bypasses topology after restart")
 
+    # Alice needs both cards. Bob can borrow the idle one only for a job
+    # that fits before the running job's deadline.
+    cli("bob", "gctl", "set-gpus", "0,1")
+    cli("alice", "gbatch", "-g", "1", "--time", "00:20:00", "sh", "-c",
+        "touch blocker; exec sleep 800")
+    wait(lambda: (ALICE / "blocker").exists(), "backfill blocker")
+    cli("alice", "gbatch", "-g", "2", "-p", "90", "touch", "both")
+    cli("bob", "gbatch", "-g", "1", "-p", "10", "--time", "00:30:00", "touch", "long")
+    wait(lambda: jobs()[30]["reason"] == "Backfill:29", "protected two-GPU job")
+    assert "multi-GPU job 29" in cli("bob", "gjob", "show", "30")
+    cli("bob", "gbatch", "-g", "1", "-p", "10", "--time", "00:02:00", "touch", "short")
+    expect(31, "Finished")
+    assert (BOB / "short").exists() and not (BOB / "long").exists()
+    cli("alice", "gjob", "hold", "29")
+    expect(30, "Finished")
+    assert (BOB / "long").exists() and not (ALICE / "both").exists()
+    cli("alice", "gjob", "release", "29")
+    cli("bob", "gbatch", "-g", "1", "-p", "10", "--time", "00:30:00", "touch", "unblocked")
+    wait(lambda: jobs()[32]["reason"] == "Backfill:29", "head protected after release")
+    # The untimed head would overlap Carol's booking. Creating it must
+    # wake Bob's job immediately, with GPU sampling still set to one hour.
+    start = time.strftime("%Y-%m-%dT%H:00:00Z", time.gmtime(time.time() + 7200))
+    cli("bob", "gctl", "reserve", "create", "--user", "carol", "--gpu-spec", "0",
+        "--start", start, "--timezone", "UTC", "--duration", "1h")
+    expect(32, "Finished")
+    assert (BOB / "unblocked").exists() and not (ALICE / "both").exists()
+    cli("bob", "gctl", "reserve", "cancel", "1")
+    print("PASS future reservation creation immediately re-evaluates backfill")
+    cli("alice", "gcancel", "28")
+    expect(28, "Cancelled")
+    expect(29, "Finished")
+    assert (ALICE / "both").exists()
+    cli("bob", "gctl", "set-gpus", "all")
+    print("PASS cross-user backfill, wait reason and immediate release on hold")
+
     cli("bob", "gctl", "approve", "--admin", "alice")
     cli("alice", "gctl", "revoke", "carol")
     cli("carol", "gqueue", denied=True)

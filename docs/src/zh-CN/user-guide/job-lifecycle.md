@@ -84,6 +84,7 @@ flowchart LR
 |------|------|------|
 | Queued | `WaitingForDependency` | 任务正在等待父任务完成 |
 | Queued | `WaitingForGpu` (`Resources`) | 任务正在等待可用 GPU |
+| Queued | `Backfill:<job_id>` | 现在启动可能耽误多卡任务 `<job_id>` |
 | Queued | `WaitingForMemory` (`Resources`) | 任务正在等待可用主机内存 |
 | Queued | `WaitingForResources` | 任务正在等待其他调度器管理的资源或限制 |
 | Hold | `JobHeldUser` | 任务被用户暂停 |

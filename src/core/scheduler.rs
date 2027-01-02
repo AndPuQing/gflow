@@ -16,6 +16,8 @@ use std::time::{Duration, SystemTime};
 
 #[path = "scheduler/access.rs"]
 mod access;
+#[path = "scheduler/backfill.rs"]
+mod backfill;
 #[path = "scheduler/builder.rs"]
 mod builder;
 #[path = "scheduler/persistence.rs"]
@@ -141,6 +143,8 @@ pub struct Scheduler {
     pub(crate) gpu_slots: HashMap<GpuUuid, GPUSlot>,
     #[serde(skip)]
     pub(crate) gpu_topology: GpuTopology,
+    #[serde(skip)]
+    pub(crate) backfill: crate::config::BackfillConfig,
     #[serde(skip)]
     pub(crate) total_memory_mb: u64,
     #[serde(skip)]

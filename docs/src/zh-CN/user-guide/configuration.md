@@ -178,6 +178,21 @@ GFLOW_DAEMON__FAIR_SHARE__HALF_LIFE_SECS=86400
 
 单用户场景下，公平调度没有可观察的效果。
 
+#### 多卡任务回填调度（Backfill） {#backfill}
+
+个人队列和共享队列默认都开启回填调度。修改运行 `gflowd` 的账号下的配置文件后，重启守护进程生效。
+
+```toml
+[daemon.backfill]
+enabled = true
+untimed_grace_secs = 300
+```
+
+如果根据运行中任务的时限能算出凑齐 GPU 的时间，调度器会立即按预计空档[安排短任务回填](gpu-management.md#backfill)。
+如果凑齐 GPU 必须等待没有时限的任务结束，调度器会先允许其他任务使用空卡，宽限期过后再逐张留卡。
+宽限期从提交时间和 `--begin` 指定时间中较晚的那个算起，默认 300 秒。将 `untimed_grace_secs` 设为 `0` 可立即开始留卡。
+将 `enabled` 设为 `false` 可恢复按队列顺序启动当前资源能满足的任务。
+
 ## 时区
 
 配置预约时间的显示和解析时区。

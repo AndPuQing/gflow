@@ -84,6 +84,7 @@ Jobs in certain states have an associated reason that provides more context:
 |-------|--------|-------------|
 | Queued | `WaitingForDependency` | Job is waiting for parent jobs to finish |
 | Queued | `WaitingForGpu` (`Resources`) | Job is waiting for available GPUs |
+| Queued | `Backfill:<job_id>` | Starting now could delay multi-GPU job `<job_id>` |
 | Queued | `WaitingForMemory` (`Resources`) | Job is waiting for available host memory |
 | Queued | `WaitingForResources` | Job is waiting for other scheduler-managed resources/limits |
 | Hold | `JobHeldUser` | Job was put on hold by user request |

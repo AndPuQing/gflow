@@ -58,6 +58,17 @@ pub(super) async fn zombie_monitor_task(state: SharedState, event_bus: Arc<Event
                 .job_runtimes()
                 .iter()
                 .filter(|rt| rt.state == JobState::Running)
+                .filter(|rt| {
+                    // A group may outlive its leader or the last escalation
+                    // signal. Probe it instead of the runner/session then.
+                    if let Some(Some(exited)) = state_guard.timing_out.get(&rt.id) {
+                        if exited() {
+                            state_guard.deadlines_changed.notify_one();
+                        }
+                        return false;
+                    }
+                    true
+                })
                 .map(|rt| {
                     let run_name = state_guard
                         .scheduler
@@ -175,6 +186,20 @@ async fn finalize_execution_result(
         let Some(job) = state_guard.get_job(result.job_id) else {
             return;
         };
+        if matches!(state_guard.timing_out.get(&result.job_id), Some(None)) {
+            // A failed stop followed by a failed probe is still unknown.
+            // Only a real exit result settles it, without a retry.
+            if result.exit_code.is_some() || result.signal.is_some() {
+                state_guard.timing_out.remove(&result.job_id);
+                if state_guard.timeout_job(result.job_id).await.is_some() {
+                    event_bus.publish(SchedulerEvent::JobTimedOut {
+                        job_id: result.job_id,
+                        run_name: job.run_name.map(|s| s.to_string()),
+                    });
+                }
+            }
+            return;
+        }
         let gpu_ids = job.gpu_ids.clone();
         let memory_mb = job.memory_limit_mb;
 
@@ -346,6 +371,10 @@ fn job_deadline(state: &SchedulerRuntime, id: u32) -> Option<SystemTime> {
     use gflow::core::job::AttemptPhase;
     let (spec, rt) = state.scheduler.get_job_parts(id)?;
     if rt.state != JobState::Running
+        || state
+            .timing_out
+            .get(&id)
+            .is_some_and(|check| check.as_ref().is_none_or(|exited| !exited()))
         || spec
             .shared
             .as_ref()
@@ -354,7 +383,7 @@ fn job_deadline(state: &SchedulerRuntime, id: u32) -> Option<SystemTime> {
     {
         return None;
     }
-    rt.started_at?.checked_add(rt.time_limit?)
+    rt.deadline()
 }
 
 /// Recompute only on mutations and deadline expiry. Notify keeps a permit if
@@ -382,33 +411,42 @@ pub(super) async fn timeout_monitor_task(state: SharedState, event_bus: Arc<Even
             continue;
         }
 
-        let (run_name, executor) = {
-            let rt = state.read().await;
-            if job_deadline(&rt, job_id) != Some(deadline) {
-                continue;
-            }
-            let name = rt
-                .scheduler
-                .get_job_spec(job_id)
-                .and_then(|spec| spec.run_name.as_ref().map(ToString::to_string));
-            (name, rt.executor())
-        };
+        let mut rt = state.write().await;
+        if job_deadline(&rt, job_id) != Some(deadline) {
+            continue;
+        }
+        let run_name = rt
+            .scheduler
+            .get_job_spec(job_id)
+            .and_then(|spec| spec.run_name.as_ref().map(ToString::to_string));
         #[cfg(target_os = "linux")]
-        if executor.kind() == "lease" {
-            let mut rt = state.write().await;
-            if job_deadline(&rt, job_id) == Some(deadline)
-                && rt.request_stop(job_id, gflow::core::job::AttemptPhase::TimingOut)
-            {
+        if rt.is_shared() {
+            if rt.request_stop(job_id, gflow::core::job::AttemptPhase::TimingOut) {
                 event_bus.publish(SchedulerEvent::JobTimedOut { job_id, run_name });
             }
             continue;
         }
 
-        // Stop before broadcasting so newly unblocked work sees the final state.
-        if let Err(error) = executor.terminate(job_id, run_name.as_deref()) {
-            tracing::error!(job_id, %error, "Failed to terminate timed-out job");
+        // Keep the running allocation and its expired deadline until the
+        // executor confirms exit. Other deadlines remain independently armed.
+        if rt.timing_out.remove(&job_id).is_none() {
+            match rt
+                .executor
+                .terminate_tracked(job_id, run_name.as_deref(), Some(changed.clone()))
+            {
+                Ok(Some(exited)) => {
+                    rt.timing_out.insert(job_id, Some(exited));
+                    continue;
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    tracing::error!(job_id, %error, "Could not confirm timeout, retaining allocation");
+                    rt.timing_out.insert(job_id, None);
+                    continue;
+                }
+            }
         }
-        if let Some(retry) = state.write().await.timeout_job(job_id).await {
+        if let Some(retry) = rt.timeout_job(job_id).await {
             event_bus.publish(SchedulerEvent::JobTimedOut { job_id, run_name });
             if let Some(job_id) = retry {
                 event_bus.publish(SchedulerEvent::JobSubmitted { job_id });
@@ -558,6 +596,61 @@ mod tests {
     use super::*;
     use gflow::core::reservation::{GpuReservation, GpuSpec, ReservationStatus};
     use std::time::{Duration, SystemTime};
+
+    #[tokio::test]
+    async fn backfill_failed_stop_needs_a_real_exit_report_and_never_retries() {
+        struct FailedStop(Arc<tokio::sync::Notify>);
+        impl Executor for FailedStop {
+            fn execute(&self, _: &Job) -> Result<()> {
+                Ok(())
+            }
+            fn terminate(&self, _: u32, _: Option<&str>) -> Result<()> {
+                self.0.notify_one();
+                bail!("unknown process group")
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let attempted = Arc::new(tokio::sync::Notify::new());
+        let mut rt = SchedulerRuntime::with_state_path(
+            Box::new(FailedStop(attempted.clone())),
+            dir.path().into(),
+            None,
+            Default::default(),
+            Default::default(),
+            Default::default(),
+        )
+        .unwrap();
+        let (id, _) = rt.scheduler.submit_job(
+            Job::builder()
+                .time_limit(Duration::from_secs(1))
+                .max_retries(1)
+                .build(),
+        );
+        assert_eq!(rt.scheduler.prepare_jobs_for_execution().len(), 1);
+        rt.scheduler.get_job_runtime_mut(id).unwrap().started_at =
+            Some(SystemTime::now() - Duration::from_secs(6));
+        let state = Arc::new(RwLock::new(rt));
+        let events = Arc::new(EventBus::new(8));
+        let monitor = tokio::spawn(timeout_monitor_task(state.clone(), events.clone()));
+        attempted.notified().await;
+        let mut result = ExecutionResult {
+            job_id: id,
+            exit_code: None,
+            signal: None,
+        };
+        finalize_execution_result(&state, &events, result).await;
+        {
+            let rt = state.read().await;
+            assert_eq!(rt.get_job(id).unwrap().state, JobState::Running);
+            assert!(job_deadline(&rt, id).is_none());
+        }
+        result.exit_code = Some(1);
+        finalize_execution_result(&state, &events, result).await;
+        monitor.abort();
+        let rt = state.read().await;
+        assert_eq!(rt.get_job(id).unwrap().state, JobState::Timeout);
+        assert!(rt.timing_out.is_empty() && rt.get_job(id + 1).is_none());
+    }
 
     #[test]
     fn zombie_check_allows_legacy_jobs_without_start_time() {

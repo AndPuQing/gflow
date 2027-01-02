@@ -357,9 +357,15 @@ mod linux {
         }
         let upgrade = hyper::upgrade::on(&mut request);
         tokio::spawn(async move {
-            if let Err(error) = serve_runner(access, peer, upgrade).await {
+            if let Err(error) = serve_runner(&access, peer, upgrade).await {
                 tracing::debug!(uid = peer.0, %error, "Runner disconnected");
             }
+            access
+                .server
+                .scheduler
+                .read()
+                .await
+                .runner_disconnected(peer.0, &access.server.event_bus);
         });
         (
             StatusCode::SWITCHING_PROTOCOLS,
@@ -369,7 +375,7 @@ mod linux {
     }
 
     async fn serve_runner(
-        access: Arc<Access>,
+        access: &Access,
         peer: Peer,
         upgrade: hyper::upgrade::OnUpgrade,
     ) -> Result<()> {

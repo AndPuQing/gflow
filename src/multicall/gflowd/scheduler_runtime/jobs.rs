@@ -288,7 +288,20 @@ impl SchedulerRuntime {
         Ok((results, submitted_jobs, next_id))
     }
 
+    // A runner result or tmux callback can arrive before the rest of its
+    // process group exits. Only the timeout monitor can settle that group.
+    fn can_settle(&mut self, job_id: u32) -> bool {
+        if matches!(self.timing_out.get(&job_id), Some(Some(_))) {
+            return false;
+        }
+        self.timing_out.remove(&job_id);
+        true
+    }
+
     pub async fn finish_job(&mut self, job_id: u32) -> bool {
+        if !self.can_settle(job_id) {
+            return false;
+        }
         let finished = self.scheduler.finish_job(job_id).is_some();
         if finished {
             self.mark_dirty();
@@ -302,6 +315,9 @@ impl SchedulerRuntime {
     }
 
     pub async fn fail_job(&mut self, job_id: u32) -> Option<Option<u32>> {
+        if !self.can_settle(job_id) {
+            return None;
+        }
         let result = self.finalize_job_with_retry(job_id, JobState::Failed).await;
         if result.is_some() {
             if let Some(job) = self.scheduler.get_job(job_id) {
@@ -312,6 +328,9 @@ impl SchedulerRuntime {
     }
 
     pub async fn explicit_fail_job(&mut self, job_id: u32) -> bool {
+        if !self.can_settle(job_id) {
+            return false;
+        }
         let result = self.scheduler.fail_job(job_id);
         if result {
             self.mark_dirty();
@@ -335,6 +354,9 @@ impl SchedulerRuntime {
     }
 
     pub async fn cancel_job(&mut self, job_id: u32) -> bool {
+        if !self.can_settle(job_id) {
+            return false;
+        }
         #[cfg(target_os = "linux")]
         if self.is_shared()
             && self

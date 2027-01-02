@@ -91,6 +91,7 @@ pub async fn run(config: gflow::config::Config, shared_mode: bool) -> anyhow::Re
         config.daemon.fair_share.clone(),
     )?;
     scheduler_runtime.configure_off_hours(&config)?;
+    scheduler_runtime.set_backfill(config.daemon.backfill);
     scheduler_runtime.set_gpu_admission(config.daemon.gpu_admission);
     scheduler_runtime.set_state_saver(state_saver_handle.clone());
     scheduler_runtime.set_quota_baseline(config.quota.clone());

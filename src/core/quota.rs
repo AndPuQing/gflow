@@ -37,7 +37,7 @@ pub struct QuotaUsage {
 }
 
 impl QuotaUsage {
-    fn add(&mut self, gpus: u32) {
+    pub(super) fn add(&mut self, gpus: u32) {
         self.jobs += 1;
         self.gpus += gpus;
     }

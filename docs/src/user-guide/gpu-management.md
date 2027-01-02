@@ -75,6 +75,34 @@ gqueue -s Running -f JOBID,NAME,ST,NODES,NODELIST(REASON)
 gjob show <job_id>
 ```
 
+### Backfill
+
+Suppose a four-GPU job is first in line, three GPUs are idle and the fourth
+is running a job with 20 minutes left on its time limit. A lower-ranked job
+with a ten-minute limit can use an idle GPU now.
+
+```bash
+gbatch -g 1 --time 00:10:00 python evaluate.py
+```
+
+A 30-minute job or one without a limit waits if it would delay the four-GPU
+job. `gqueue` shows `Backfill:42` when job 42 is being protected. Use a realistic
+`--time` because gflow enforces the limit. When the scheduler needs a GPU
+held by a job without a time limit, it starts saving free GPUs after a
+[configurable grace period](configuration.md#multi-gpu-backfill).
+
+Each scheduling pass protects at most one eligible multi-GPU job in the
+existing queue order. The estimate uses running jobs' start times and limits.
+A priority change, an early finish, a delayed exit or external GPU use can
+change the actual start time. Jobs keep their GPUs until the normal release
+and availability checks pass.
+
+The scheduler checks each new GPU job and the protected job against other
+users' `gctl reserve` bookings for the entire projected run. Jobs can finish
+exactly when a booking starts, or use other GPUs if enough capacity remains.
+Jobs without a time limit have no assumed end. Creating a booking does not
+interrupt jobs that are already running.
+
 ### Shared GPU Mode
 
 Use shared mode when you want multiple jobs to co-locate on one physical GPU.
